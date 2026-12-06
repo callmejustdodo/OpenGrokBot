@@ -24,6 +24,7 @@ use formation_proto::policy::{Caller, Chain};
 use formation_proto::request::WorkRequest;
 use formation_proto::team::{Invitation, Member, MemberRole, Team, TeamId, TeamJoin, WhoIs};
 
+use super::roster::MAX_ROSTER_MEMBERS;
 use super::*;
 use crate::ports::{
     CommandCall, CommandHandler, EventSink, MIGRATIONS_B, Peers, Result, TeamRecord, TeamRepo,
@@ -902,6 +903,95 @@ fn the_invitee_refuses_bad_links_and_bad_replies() {
     assert!(error.message.contains("another team"), "{error}");
     assert_eq!(minsu.store.team().unwrap(), None);
     assert!(minsu.events.teams().is_empty());
+}
+
+/// Nothing of a bad reply is stored: no member, no `me`, no team.
+fn assert_nothing_stored(mac: &Mac) {
+    assert_eq!(mac.store.team().unwrap(), None);
+    assert_eq!(mac.store.me().unwrap(), None);
+    assert!(mac.store.members().unwrap().is_empty());
+    assert!(mac.events.teams().is_empty());
+}
+
+#[test]
+fn a_reply_whose_roster_version_the_store_cannot_hold_leaves_nothing_and_a_retry_joins() {
+    let world = World::new();
+    let invitation = world.invite();
+    let minsu = world.invitee("minsu");
+
+    for version in [0, i64::MAX as u64 + 1, u64::MAX] {
+        *minsu.peers.tamper.lock().unwrap() = Some(Box::new(move |accepted| {
+            accepted.version = version;
+        }));
+        let error = minsu.join(&invitation.link).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal, "{version}");
+        assert!(error.message.contains("roster version"), "{error}");
+        assert_nothing_stored(&minsu);
+    }
+
+    // The creator's Mac answers the retry from the same Mac with the same join.
+    *minsu.peers.tamper.lock().unwrap() = None;
+    let joined = minsu.join(&invitation.link).unwrap();
+    assert_eq!(minsu.me(), joined.me);
+    assert_eq!(minsu.version(), world.creator.version());
+}
+
+#[test]
+fn a_reply_with_more_members_than_any_team_leaves_nothing() {
+    let world = World::new();
+    let invitation = world.invite();
+    let minsu = world.invitee("minsu");
+    *minsu.peers.tamper.lock().unwrap() = Some(Box::new(|accepted| {
+        let template = accepted.members[0].clone();
+        let extra = MAX_ROSTER_MEMBERS + 1 - accepted.members.len();
+        accepted.members.extend((0..extra).map(|n| Member {
+            id: MemberId::generate(),
+            github_login: format!("extra-{n}"),
+            tailscale_login: format!("extra-{n}@example.com"),
+            tailscale_node: format!("nEXTRA{n}"),
+            role: MemberRole::Member,
+            ..template.clone()
+        }));
+    }));
+
+    let error = minsu.join(&invitation.link).unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("more members"), "{error}");
+    assert_nothing_stored(&minsu);
+}
+
+#[test]
+fn a_reply_with_a_name_or_login_the_creator_would_not_take_leaves_nothing() {
+    let world = World::new();
+    let invitation = world.invite();
+    let minsu = world.invitee("minsu");
+    let tampers: [(&str, Tamper); 4] = [
+        (
+            "a control character",
+            Box::new(|accepted| accepted.members[0].display_name = "Do\u{1b}[2Jhyeon".into()),
+        ),
+        (
+            "an untrimmed name",
+            Box::new(|accepted| accepted.members[0].display_name = " Dohyeon".into()),
+        ),
+        (
+            "a login with a space",
+            Box::new(|accepted| accepted.members[0].github_login = "doh yeon".into()),
+        ),
+        (
+            "an empty login",
+            Box::new(|accepted| accepted.members[0].github_login = String::new()),
+        ),
+    ];
+
+    for (why, tamper) in tampers {
+        *minsu.peers.tamper.lock().unwrap() = Some(tamper);
+        let error = minsu.join(&invitation.link).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal, "{why}");
+        assert!(error.message.contains("not valid"), "{why}: {error}");
+        assert_nothing_stored(&minsu);
+    }
 }
 
 #[test]

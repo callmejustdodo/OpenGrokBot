@@ -3,7 +3,8 @@
 
 use formation_proto::ask::Question;
 use formation_proto::common::{
-    AgentId, ApprovalId, MemberId, MessageId, QuestionId, RequestId, RuleId, SessionId, Timestamp,
+    AgentId, ApiError, ApprovalId, ErrorCode, MemberId, MessageId, QuestionId, RequestId, RuleId,
+    SessionId, Timestamp,
 };
 use formation_proto::policy::{Approval, ApprovalStatus, Rule, ShareSettings};
 use formation_proto::request::{QueueItem, WorkRequest};
@@ -13,12 +14,20 @@ use crate::ports::Result;
 
 /// The team this Mac belongs to (one in the first version). On the creator's Mac it
 /// is the authoritative roster's state; on a member's Mac, the copy last applied.
+///
+/// A team whose creator's Mac is reached over iroh (TASK-047) keeps the
+/// creator's key beside the record, in [`TeamRepo::creator_key`], rather than in
+/// a field here, so code that builds a record keeps compiling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamRecord {
     pub id: TeamId,
     /// Where the creator's Mac serves the roster and joins: its MagicDNS name or
     /// tailnet IP, from the invitation link (its own address on the creator's Mac).
+    /// Empty for a team reached over iroh.
     pub creator_host: String,
+    /// The creator's peer port. For a team reached over iroh it is
+    /// [`IROH_TEAM_PORT`](crate::team::IROH_TEAM_PORT), a placeholder nothing
+    /// reads: the team table needs a port.
     pub creator_port: u16,
     /// The roster version held; only the creator's Mac increases it.
     pub roster_version: u64,
@@ -45,6 +54,26 @@ pub trait TeamRepo {
     fn remove_member(&self, id: MemberId, at: Timestamp) -> Result<()>;
     fn put_invitation(&self, invitation: &Invitation) -> Result<()>;
     fn invitation_by_code(&self, code: &str) -> Result<Option<Invitation>>;
+
+    /// The team creator's iroh identity, `iroh:` and the key in 64 lowercase hex
+    /// digits, when the creator's Mac is reached over iroh (TASK-047); `None`
+    /// for a tailnet team and when no team is stored. A store that keeps no team
+    /// reached over iroh has none.
+    fn creator_key(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Stores `team` as `put_team(Some(team))` does, with the creator's iroh
+    /// identity. A later `put_team(Some(..))` keeps the key, as it updates the
+    /// stored team; `put_team(None)` forgets both. A store that keeps no team
+    /// reached over iroh refuses.
+    fn put_team_with_key(&self, team: &TeamRecord, creator_key: &str) -> Result<()> {
+        let _ = (team, creator_key);
+        Err(ApiError::new(
+            ErrorCode::Internal,
+            "this store keeps no team reached over iroh",
+        ))
+    }
 }
 
 pub trait ShareRepo {

@@ -17,23 +17,36 @@
 //!   refusal reaches listeners as a `question_update` or `request_update` with
 //!   status `failed`; a delivered request arrives as a `request_update`; a
 //!   delivered question is published by the owner's Mac from then on.
+//!
+//! Two transports carry the same calls and events connection, and everything
+//! above works the same on both:
+//!
+//! - [`PeerClient::new`], over the tailnet: HTTP and WebSocket over TCP to the
+//!   address [`PeerDirectory::address`] gives, a fresh connection per call.
+//! - [`PeerClient::new_iroh`], with the `iroh` feature (TASK-052): HTTP/1.1
+//!   and WebSocket over the QUIC streams of one connection per teammate,
+//!   dialed by the key in their roster entry. `client/iroh.rs` holds its rules
+//!   and what is still open, joining a team as a guest included (TASK-047).
 
 use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Bytes;
 use futures_util::StreamExt;
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use formation_proto::ask::{AskTarget, Question, QuestionStatus};
 use formation_proto::common::{ApiError, ErrorCode, MemberId, QuestionId, RequestId};
@@ -53,15 +66,22 @@ use super::outbox::{
 use super::presence::PresenceBook;
 use crate::ports::{Peers, Result};
 
+#[cfg(feature = "iroh")]
+mod iroh;
+#[cfg(feature = "iroh")]
+pub use self::iroh::MAX_JOIN_REPLY;
+
 /// The roster as this Mac knows it, and where each teammate's peer server is.
 /// formationd backs it with the team store and Tailscale (a member record holds
 /// the node's stable ID, not an address); tests use a fixed table.
 pub trait PeerDirectory: Send + Sync {
     /// This Mac's member, once in a team.
     fn me(&self) -> Option<MemberId>;
-    /// Members not removed, this Mac's own included.
+    /// Members not removed, this Mac's own included. Over iroh, a teammate's
+    /// key is read from their entry here.
     fn members(&self) -> Vec<Member>;
     /// `host:port` of the member's peer server, such as `100.101.102.103:7413`.
+    /// Only the tailnet transport uses it.
     fn address(&self, member: MemberId) -> Option<String>;
 }
 
@@ -94,8 +114,8 @@ impl Default for PeerClientConfig {
     }
 }
 
-/// The [`Peers`] port over the tailnet. Dropping it stops its tasks; the outbox
-/// store keeps what was waiting.
+/// The [`Peers`] port over the tailnet or, with the `iroh` feature, over iroh.
+/// Dropping it stops its tasks; the outbox store keeps what was waiting.
 pub struct PeerClient {
     inner: Arc<ClientInner>,
 }
@@ -117,11 +137,15 @@ struct Link {
 }
 
 impl PeerClient {
+    /// The client over the tailnet: HTTP and WebSocket over TCP to the address
+    /// the directory gives.
     pub fn new(
         directory: Arc<dyn PeerDirectory>,
         store: Arc<dyn OutboxStore>,
         config: PeerClientConfig,
     ) -> Result<Self> {
+        #[cfg(feature = "iroh")]
+        super::iroh::install_crypto_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
@@ -132,14 +156,40 @@ impl PeerClient {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("HTTP client: {e}")))?;
+        Ok(Self::over(Transport::Tcp(client), directory, store, config))
+    }
+
+    /// The client over iroh: each teammate is dialed from `endpoint` by the key
+    /// in their roster entry (`tailscale_node`, see
+    /// [`PeerKey::from_identity`](super::iroh::PeerKey::from_identity)). Pass
+    /// the endpoint the peer server accepts on; the client never closes it.
+    /// [`Peers::join`] takes the creator's iroh identity (`iroh:<key>`) as the
+    /// address and joins as a guest.
+    #[cfg(feature = "iroh")]
+    pub fn new_iroh(
+        endpoint: ::iroh::Endpoint,
+        directory: Arc<dyn PeerDirectory>,
+        store: Arc<dyn OutboxStore>,
+        config: PeerClientConfig,
+    ) -> Self {
+        let links = self::iroh::IrohLinks::new(endpoint, &config);
+        Self::over(Transport::Iroh(links), directory, store, config)
+    }
+
+    fn over(
+        transport: Transport,
+        directory: Arc<dyn PeerDirectory>,
+        store: Arc<dyn OutboxStore>,
+        config: PeerClientConfig,
+    ) -> Self {
         let http = Arc::new(Http {
-            client,
+            transport,
             directory: directory.clone(),
         });
         let outbox = Outbox::new(store, http.clone(), config.retry);
         let (events, _) = broadcast::channel(1024);
         let (stop, _) = watch::channel(false);
-        Ok(Self {
+        Self {
             inner: Arc::new(ClientInner {
                 directory,
                 http,
@@ -150,7 +200,7 @@ impl PeerClient {
                 links: Mutex::new(HashMap::new()),
                 stop,
             }),
-        })
+        }
     }
 
     /// Starts the outbox (sending what the store kept) and connects to every
@@ -167,10 +217,12 @@ impl PeerClient {
     /// drops removed ones. Call after the roster changes.
     pub fn sync_members(&self) {
         let me = self.inner.directory.me();
-        let wanted: Vec<MemberId> = self
-            .inner
-            .directory
-            .members()
+        let members = self.inner.directory.members();
+        #[cfg(feature = "iroh")]
+        if let Transport::Iroh(links) = &self.inner.http.transport {
+            links.keep_only(&members);
+        }
+        let wanted: Vec<MemberId> = members
             .into_iter()
             .map(|member| member.id)
             .filter(|id| Some(*id) != me)
@@ -217,12 +269,25 @@ impl PeerClient {
         &self.inner.outbox
     }
 
+    /// Connections kept over iroh for later calls.
+    #[cfg(all(test, feature = "iroh"))]
+    pub(crate) fn kept_connections(&self) -> usize {
+        match &self.inner.http.transport {
+            Transport::Tcp(_) => 0,
+            Transport::Iroh(links) => links.kept(),
+        }
+    }
+
     /// Stops the events connections and the outbox.
     pub fn shutdown(&self) {
         self.inner.stop.send_replace(true);
         self.inner.outbox.shutdown();
         for link in lock(&self.inner.links).values() {
             link.task.abort();
+        }
+        #[cfg(feature = "iroh")]
+        if let Transport::Iroh(links) = &self.inner.http.transport {
+            links.let_go();
         }
     }
 }
@@ -235,20 +300,28 @@ impl Drop for PeerClient {
 
 #[async_trait]
 impl Peers for PeerClient {
+    /// Over iroh `creator_address` is the creator's iroh identity
+    /// (`iroh:<key>`): the call goes once, as a guest, on a connection of its
+    /// own (`client/iroh.rs`).
     async fn join(&self, creator_address: &str, join: PeerJoin) -> Result<PeerJoinAccepted> {
-        let url = format!("http://{}{PATH_TEAM_JOIN}", peer_address(creator_address));
-        Ok(self.inner.http.call(Method::POST, url, Some(&join)).await?)
+        let route = self.inner.http.join_route(creator_address)?;
+        let http = &self.inner.http;
+        Ok(http
+            .call(Method::POST, route, Some(&join), Repeat::Unsafe)
+            .await?)
     }
 
     async fn roster(&self, member: MemberId) -> Result<Vec<Member>> {
-        let url = self.inner.http.url(member, PATH_TEAM)?;
-        let roster: RosterResponse = self.inner.http.call(Method::GET, url, NO_BODY).await?;
+        let route = self.inner.http.route(member, PATH_TEAM)?;
+        let http = &self.inner.http;
+        let roster: RosterResponse = http.call(Method::GET, route, NO_BODY, Repeat::Safe).await?;
         Ok(roster.members)
     }
 
     async fn agents(&self, member: MemberId) -> Result<Vec<SharedAgentView>> {
-        let url = self.inner.http.url(member, PATH_AGENTS)?;
-        let agents: AgentsResponse = self.inner.http.call(Method::GET, url, NO_BODY).await?;
+        let route = self.inner.http.route(member, PATH_AGENTS)?;
+        let http = &self.inner.http;
+        let agents: AgentsResponse = http.call(Method::GET, route, NO_BODY, Repeat::Safe).await?;
         Ok(agents.agents)
     }
 
@@ -283,11 +356,16 @@ impl Peers for PeerClient {
             // Being sent right now: cancel it on the owner's Mac.
         }
         let path = format!("/v1/questions/{question_id}/action");
-        let url = self.inner.http.url(member, &path)?;
+        let route = self.inner.http.route(member, &path)?;
+        // A refresh or a route acted on twice is a `conflict` or a second run.
+        let repeat = match action {
+            PeerQuestionAction::Cancel => Repeat::Safe,
+            PeerQuestionAction::Refresh | PeerQuestionAction::Route { .. } => Repeat::Unsafe,
+        };
         Ok(self
             .inner
             .http
-            .call(Method::POST, url, Some(&action))
+            .call(Method::POST, route, Some(&action), repeat)
             .await?)
     }
 
@@ -313,11 +391,12 @@ impl Peers for PeerClient {
         if self.inner.outbox.contains(OutboxKey::Request(id)) {
             return Err(not_delivered());
         }
-        let url = self
+        let route = self
             .inner
             .http
-            .url(member, &format!("{PATH_REQUESTS}/{id}"))?;
-        Ok(self.inner.http.call(Method::GET, url, NO_BODY).await?)
+            .route(member, &format!("{PATH_REQUESTS}/{id}"))?;
+        let http = &self.inner.http;
+        Ok(http.call(Method::GET, route, NO_BODY, Repeat::Safe).await?)
     }
 
     async fn cancel_request(&self, member: MemberId, id: RequestId) -> Result<WorkRequest> {
@@ -327,11 +406,14 @@ impl Peers for PeerClient {
                 .inner
                 .local_request(&entry, RequestStatus::Canceled, None);
         }
-        let url = self
+        let route = self
             .inner
             .http
-            .url(member, &format!("{PATH_REQUESTS}/{id}/cancel"))?;
-        Ok(self.inner.http.call(Method::POST, url, NO_BODY).await?)
+            .route(member, &format!("{PATH_REQUESTS}/{id}/cancel"))?;
+        let http = &self.inner.http;
+        Ok(http
+            .call(Method::POST, route, NO_BODY, Repeat::Safe)
+            .await?)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<PeerEvent> {
@@ -491,12 +573,37 @@ impl ClientInner {
             .ok_or_else(|| ApiError::new(ErrorCode::NotMember, "this Mac is not in a team"))
     }
 
-    async fn read_events(
+    /// Opens the events connection to `member` with `open`, within the connect
+    /// timeout, and reads it until it ends.
+    async fn follow_events<S>(
         &self,
         member: MemberId,
-        mut socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        open: impl Future<Output = Option<WebSocketStream<S>>>,
         stop: &mut watch::Receiver<bool>,
-    ) {
+    ) -> Followed
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let connect = tokio::time::timeout(self.config.connect_timeout, open);
+        let connected = tokio::select! {
+            connected = connect => connected,
+            _ = stopped(stop) => return Followed::Stopped,
+        };
+        let Ok(Some(socket)) = connected else {
+            return Followed::NotOpened;
+        };
+        self.read_events(member, socket, stop).await;
+        Followed::Read
+    }
+
+    async fn read_events<S>(
+        &self,
+        member: MemberId,
+        mut socket: WebSocketStream<S>,
+        stop: &mut watch::Receiver<bool>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         loop {
             let frame = tokio::select! {
                 frame = tokio::time::timeout(self.config.idle_timeout, socket.next()) => frame,
@@ -520,6 +627,17 @@ impl ClientInner {
     }
 }
 
+/// How one events connection went.
+enum Followed {
+    /// It opened and was read until it ended.
+    Read,
+    /// It did not open: no address or key, refused, or not within the connect
+    /// timeout. The teammate counts as offline.
+    NotOpened,
+    /// The client stopped.
+    Stopped,
+}
+
 /// Keeps one events connection to `member` open, reconnecting with backoff.
 async fn run_link(inner: Arc<ClientInner>, member: MemberId, nudge: Arc<Notify>) {
     let mut stop = inner.stop.subscribe();
@@ -528,20 +646,28 @@ async fn run_link(inner: Arc<ClientInner>, member: MemberId, nudge: Arc<Notify>)
         if *stop.borrow() {
             return;
         }
-        if let Some(address) = inner.directory.address(member) {
-            let url = format!("ws://{address}{PATH_EVENTS}");
-            let connect = tokio::time::timeout(
-                inner.config.connect_timeout,
-                tokio_tungstenite::connect_async(url),
-            );
-            let connected = tokio::select! {
-                connected = connect => connected,
-                _ = stopped(&mut stop) => return,
-            };
-            if let Ok(Ok((socket, _response))) = connected {
-                failures = 0;
-                inner.read_events(member, socket, &mut stop).await;
+        let followed = match &inner.http.transport {
+            Transport::Tcp(_) => match inner.directory.address(member) {
+                Some(address) => {
+                    let url = format!("ws://{address}{PATH_EVENTS}");
+                    let open = async {
+                        let connected = tokio_tungstenite::connect_async(url).await;
+                        connected.ok().map(|(socket, _response)| socket)
+                    };
+                    inner.follow_events(member, open, &mut stop).await
+                }
+                None => Followed::NotOpened,
+            },
+            #[cfg(feature = "iroh")]
+            Transport::Iroh(links) => {
+                let open = links.events(inner.directory.as_ref(), member);
+                inner.follow_events(member, open, &mut stop).await
             }
+        };
+        match followed {
+            Followed::Read => failures = 0,
+            Followed::NotOpened => {}
+            Followed::Stopped => return,
         }
         inner.lost(member);
         failures = failures.saturating_add(1);
@@ -582,6 +708,18 @@ async fn forward_outcomes(
 
 const NO_BODY: Option<&()> = None;
 
+/// Whether a call may reach the owner's Mac twice: it acts on a repeat once
+/// (every `GET`, an ask by its question ID, a work request by its idempotency
+/// key, canceling a request or a question) or not (refreshing or routing a
+/// question, joining). Over iroh a call whose reply was lost is sent once
+/// more only when it is safe; TCP never sends one twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    Safe,
+    Unsafe,
+}
+
+#[derive(Clone)]
 enum CallError {
     /// Not reached (`peer_offline`); worth retrying.
     Unreachable(ApiError),
@@ -597,20 +735,91 @@ impl From<CallError> for ApiError {
     }
 }
 
+/// How calls and the events connection reach a teammate's peer server.
+enum Transport {
+    /// HTTP and WebSocket over TCP, to the address the directory gives.
+    Tcp(reqwest::Client),
+    /// HTTP/1.1 and WebSocket over QUIC streams, to the key the roster gives.
+    #[cfg(feature = "iroh")]
+    Iroh(self::iroh::IrohLinks),
+}
+
+/// Where one call goes.
+enum Route {
+    /// `http://host:port/path` on the tailnet.
+    Url(String),
+    /// A path on the peer server at a key.
+    #[cfg(feature = "iroh")]
+    Iroh(super::iroh::PeerKey, String),
+    /// `POST /v1/team/join` to the creator's Mac at a key, as a guest.
+    #[cfg(feature = "iroh")]
+    Join(super::iroh::PeerKey),
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(url) => f.write_str(url),
+            #[cfg(feature = "iroh")]
+            Self::Iroh(key, path) => f.write_str(&self::iroh::place(*key, path)),
+            #[cfg(feature = "iroh")]
+            Self::Join(key) => f.write_str(&self::iroh::place(*key, PATH_TEAM_JOIN)),
+        }
+    }
+}
+
 struct Http {
-    client: reqwest::Client,
+    transport: Transport,
     directory: Arc<dyn PeerDirectory>,
 }
 
 impl Http {
-    fn url(&self, member: MemberId, path: &str) -> std::result::Result<String, CallError> {
-        let address = self.directory.address(member).ok_or_else(|| {
-            CallError::Rejected(ApiError::new(
-                ErrorCode::NotFound,
-                format!("no tailnet address for member {member}"),
-            ))
-        })?;
-        Ok(format!("http://{address}{path}"))
+    fn route(&self, member: MemberId, path: &str) -> std::result::Result<Route, CallError> {
+        match &self.transport {
+            Transport::Tcp(_) => {
+                let address = self.directory.address(member).ok_or_else(|| {
+                    CallError::Rejected(ApiError::new(
+                        ErrorCode::NotFound,
+                        format!("no tailnet address for member {member}"),
+                    ))
+                })?;
+                Ok(Route::Url(format!("http://{address}{path}")))
+            }
+            #[cfg(feature = "iroh")]
+            Transport::Iroh(_) => {
+                let key = self::iroh::key_of(self.directory.as_ref(), member)?;
+                Ok(Route::Iroh(key, path.to_owned()))
+            }
+        }
+    }
+
+    fn join_route(&self, creator_address: &str) -> std::result::Result<Route, ApiError> {
+        match &self.transport {
+            Transport::Tcp(_) => Ok(Route::Url(format!(
+                "http://{}{PATH_TEAM_JOIN}",
+                peer_address(creator_address)
+            ))),
+            #[cfg(feature = "iroh")]
+            Transport::Iroh(_) => self::iroh::creator_key(creator_address).map(Route::Join),
+        }
+    }
+
+    /// Why the outbox cannot send to `member` now. Not a refusal: the call was
+    /// queued with an address or a key, and one may come back.
+    fn unroutable(&self, member: MemberId) -> Option<ApiError> {
+        match &self.transport {
+            // The directory could not reach Tailscale, say.
+            Transport::Tcp(_) => self.directory.address(member).is_none().then(|| {
+                ApiError::new(
+                    ErrorCode::PeerOffline,
+                    format!("no tailnet address for member {member} yet"),
+                )
+            }),
+            #[cfg(feature = "iroh")]
+            Transport::Iroh(_) => self::iroh::key_of(self.directory.as_ref(), member)
+                .err()
+                .map(|error| ApiError::new(ErrorCode::PeerOffline, ApiError::from(error).message)),
+        }
     }
 
     async fn ask(
@@ -618,8 +827,10 @@ impl Http {
         member: MemberId,
         ask: &PeerAsk,
     ) -> std::result::Result<PeerAskAccepted, CallError> {
-        let url = self.url(member, PATH_ASK)?;
-        self.call(Method::POST, url, Some(ask)).await
+        let route = self.route(member, PATH_ASK)?;
+        // The owner's Mac acts once per question ID.
+        self.call(Method::POST, route, Some(ask), Repeat::Safe)
+            .await
     }
 
     async fn create_request(
@@ -627,40 +838,48 @@ impl Http {
         member: MemberId,
         request: &PeerRequestCreate,
     ) -> std::result::Result<WorkRequest, CallError> {
-        let url = self.url(member, PATH_REQUESTS)?;
-        self.call(Method::POST, url, Some(request)).await
+        let route = self.route(member, PATH_REQUESTS)?;
+        // The owner's Mac acts once per idempotency key.
+        self.call(Method::POST, route, Some(request), Repeat::Safe)
+            .await
     }
 
     async fn call<B, T>(
         &self,
         method: Method,
-        url: String,
+        route: Route,
         body: Option<&B>,
+        repeat: Repeat,
     ) -> std::result::Result<T, CallError>
     where
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let mut request = self.client.request(method, &url);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| CallError::Unreachable(offline(&url, &e)))?;
-        let status = response.status();
-        // A reply cut off midway may still have been acted on; retrying is safe
-        // because replays reuse the asker's IDs.
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| CallError::Unreachable(offline(&url, &e)))?;
+        let (status, bytes) = match (&self.transport, &route, repeat) {
+            // TCP dials afresh for every call and never sends one twice.
+            (Transport::Tcp(client), Route::Url(url), _) => {
+                tcp_exchange(client, method, url, body).await?
+            }
+            #[cfg(feature = "iroh")]
+            (Transport::Iroh(links), Route::Iroh(key, path), repeat) => {
+                links.exchange(*key, method, path, body, repeat).await?
+            }
+            // Never sent twice, whatever `repeat` says.
+            #[cfg(feature = "iroh")]
+            (Transport::Iroh(links), Route::Join(key), _) => links.join(*key, body).await?,
+            #[cfg(feature = "iroh")]
+            _ => {
+                return Err(CallError::Rejected(ApiError::new(
+                    ErrorCode::Internal,
+                    format!("{route} is not on this client's transport"),
+                )));
+            }
+        };
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|e| {
                 CallError::Rejected(ApiError::new(
                     ErrorCode::Internal,
-                    format!("unexpected reply from {url}: {e}"),
+                    format!("unexpected reply from {route}: {e}"),
                 ))
             });
         }
@@ -680,12 +899,12 @@ impl Http {
             {
                 Err(CallError::Unreachable(ApiError::new(
                     ErrorCode::PeerOffline,
-                    format!("{url} answered {status}"),
+                    format!("{route} answered {status}"),
                 )))
             }
             Err(_) => Err(CallError::Rejected(ApiError::new(
                 ErrorCode::Internal,
-                format!("{url} answered {status}"),
+                format!("{route} answered {status}"),
             ))),
         }
     }
@@ -694,13 +913,8 @@ impl Http {
 #[async_trait]
 impl Deliver for Http {
     async fn deliver(&self, member: MemberId, payload: &OutboxPayload) -> Delivery {
-        // The call was queued with an address; not resolving one now (the
-        // directory could not reach Tailscale, say) is not a refusal.
-        if self.directory.address(member).is_none() {
-            return Delivery::Unreachable(ApiError::new(
-                ErrorCode::PeerOffline,
-                format!("no tailnet address for member {member} yet"),
-            ));
+        if let Some(error) = self.unroutable(member) {
+            return Delivery::Unreachable(error);
         }
         let result = match payload {
             OutboxPayload::Ask { ask } => self.ask(member, ask).await.map(Delivered::Ask),
@@ -732,6 +946,34 @@ fn rate_limited_for_now(payload: &OutboxPayload, error: &ApiError) -> bool {
         OutboxPayload::Request { request } => request.chain,
     };
     error.code == ErrorCode::RateLimited && chain.depth <= MAX_CHAIN_DEPTH
+}
+
+/// One call over TCP: its status and body.
+async fn tcp_exchange<B>(
+    client: &reqwest::Client,
+    method: Method,
+    url: &str,
+    body: Option<&B>,
+) -> std::result::Result<(StatusCode, Bytes), CallError>
+where
+    B: Serialize + ?Sized,
+{
+    let mut request = client.request(method, url);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| CallError::Unreachable(offline(url, &e)))?;
+    let status = response.status();
+    // A reply cut off midway may still have been acted on; retrying is safe
+    // because replays reuse the asker's IDs.
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| CallError::Unreachable(offline(url, &e)))?;
+    Ok((status, bytes))
 }
 
 fn offline(url: &str, error: &reqwest::Error) -> ApiError {
