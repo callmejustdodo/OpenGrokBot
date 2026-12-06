@@ -25,8 +25,10 @@
 //! With the `iroh` feature, `IrohPeerApi` serves the same router and state over
 //! iroh connections: the caller is the key the QUIC handshake proved, checked
 //! once at the connection, on roster changes, and on every request as above.
-//! It has no join handler, so `POST /v1/team/join` answers `not_found` there
-//! (see `api/iroh.rs`).
+//! With a join handler it admits a key that is not a member as a guest while
+//! this Mac's team, created over iroh with this endpoint's key, has an
+//! invitation open, to reach `POST /v1/team/join` and nothing else (see
+//! `api/iroh.rs`).
 
 mod caller;
 mod error;

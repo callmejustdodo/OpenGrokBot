@@ -58,9 +58,9 @@ mod outbox;
 mod tests;
 
 /// B's schema: the team tables (2000); sharing, questions, requests, queues,
-/// approvals, and rules (2001); and the asker's outbox (2002, for
-/// [`OutboxStore`](crate::peer::outbox::OutboxStore)). Pass it beside A's
-/// `store::MIGRATIONS`.
+/// approvals, and rules (2001); the asker's outbox (2002, for
+/// [`OutboxStore`](crate::peer::outbox::OutboxStore)); and the team creator's
+/// iroh key (2003). Pass it beside A's `store::MIGRATIONS`.
 pub const COLLAB_MIGRATIONS: &[Migration] = &[
     crate::team::MIGRATIONS[0],
     Migration {
@@ -73,6 +73,7 @@ pub const COLLAB_MIGRATIONS: &[Migration] = &[
         name: "outbox",
         sql: include_str!("migrations/2002_outbox.sql"),
     },
+    crate::team::MIGRATIONS[1],
 ];
 
 /// B's repositories on a shared [`SqliteStore`] opened with [`COLLAB_MIGRATIONS`].
@@ -443,6 +444,48 @@ impl TeamRepo for SqliteCollabStore {
 
     fn invitation_by_code(&self, code: &str) -> Result<Option<Invitation>> {
         self.with(|c| select_one(c, &INVITATION, "WHERE code=?1", [code]))
+    }
+
+    fn creator_key(&self) -> Result<Option<String>> {
+        self.with(|c| {
+            let key = c
+                .query_row("SELECT creator_key FROM team WHERE singleton=1", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .optional()
+                .map_err(db_error)?;
+            Ok(key.flatten())
+        })
+    }
+
+    /// `put_team`, then the key, in one transaction. `put_team` leaves the
+    /// column alone when it updates the row, so the key stays with the team.
+    fn put_team_with_key(&self, team: &TeamRecord, creator_key: &str) -> Result<()> {
+        self.with(|c| {
+            let transaction = c.transaction().map_err(db_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO team (singleton, id, creator_host, creator_port, roster_version,
+                         open_invitation_code, creator_key)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(singleton) DO UPDATE SET id=excluded.id,
+                         creator_host=excluded.creator_host, creator_port=excluded.creator_port,
+                         roster_version=excluded.roster_version,
+                         open_invitation_code=excluded.open_invitation_code,
+                         creator_key=excluded.creator_key",
+                    params![
+                        team.id.to_string(),
+                        team.creator_host,
+                        team.creator_port,
+                        i64::try_from(team.roster_version).map_err(internal)?,
+                        team.open_invitation,
+                        creator_key,
+                    ],
+                )
+                .map_err(db_error)?;
+            transaction.commit().map_err(db_error)?;
+            Ok(())
+        })
     }
 }
 

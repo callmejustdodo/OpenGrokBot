@@ -98,5 +98,7 @@ pub use server::{is_tailscale_ip, is_tailscale_ipv4};
 pub use tailnet::{DirectoryConfig, NodeAddressSource, TailnetDirectory, TailscaleCallers};
 pub use tailscale::{NodeAddresses, SelfNode, Tailscale, Via};
 
+#[cfg(all(test, feature = "iroh"))]
+mod iroh_join_test;
 #[cfg(test)]
 mod loopback_test;

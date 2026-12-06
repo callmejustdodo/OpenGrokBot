@@ -120,6 +120,108 @@ fn team_record_and_me_round_trip_and_survive_a_reopen() {
     }
 }
 
+/// The identity of RFC 8032's first test key.
+const CREATOR_KEY: &str = "iroh:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+fn tailnet_team() -> TeamRecord {
+    TeamRecord {
+        id: TeamId::generate(),
+        creator_host: "dohyeon-mbp.tail0000.ts.net".into(),
+        creator_port: 7413,
+        roster_version: 3,
+        open_invitation: Some("7F3K-Q9PX".into()),
+    }
+}
+
+#[test]
+fn a_team_record_round_trips_with_and_without_a_creator_key() {
+    let store = store();
+    let tailnet = tailnet_team();
+    store.put_team(Some(&tailnet)).unwrap();
+    assert_eq!(store.team().unwrap(), Some(tailnet));
+    assert_eq!(store.creator_key().unwrap(), None);
+    store.put_team(None).unwrap();
+
+    let iroh = TeamRecord {
+        id: TeamId::generate(),
+        creator_host: String::new(),
+        creator_port: crate::team::IROH_TEAM_PORT,
+        roster_version: 1,
+        open_invitation: None,
+    };
+    store.put_team_with_key(&iroh, CREATOR_KEY).unwrap();
+    assert_eq!(store.team().unwrap(), Some(iroh.clone()));
+    assert_eq!(store.creator_key().unwrap().as_deref(), Some(CREATOR_KEY));
+
+    // A roster change stores the record again and keeps the key.
+    let bumped = TeamRecord {
+        roster_version: 2,
+        open_invitation: Some("7F3K-Q9PX".into()),
+        ..iroh.clone()
+    };
+    store.put_team(Some(&bumped)).unwrap();
+    assert_eq!(store.team().unwrap(), Some(bumped));
+    assert_eq!(store.creator_key().unwrap().as_deref(), Some(CREATOR_KEY));
+
+    // Forgetting the team forgets the key; a team stored after it has none.
+    store.put_team(None).unwrap();
+    assert_eq!(store.creator_key().unwrap(), None);
+    store.put_team(Some(&tailnet_team())).unwrap();
+    assert_eq!(store.creator_key().unwrap(), None);
+
+    // The column takes only an iroh identity.
+    assert!(store.put_team_with_key(&iroh, "nminsu").is_err());
+}
+
+#[test]
+fn a_database_from_before_the_creator_key_upgrades_in_place() {
+    let path = std::env::temp_dir().join(format!("formation-upgrade-{}.db", AgentId::generate()));
+    let before: Vec<Migration> = COLLAB_MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|m| m.version < 2003)
+        .collect();
+    let creator = member("dohyeon", MemberRole::Creator);
+    let minsu = member("minsu", MemberRole::Member);
+    let record = tailnet_team();
+    {
+        let sqlite = SqliteStore::open(&path, &[MIGRATIONS, &before]).unwrap();
+        let store = SqliteCollabStore::new(Arc::new(sqlite));
+        store.put_member(&creator).unwrap();
+        store.put_member(&minsu).unwrap();
+        store.set_me(creator.id).unwrap();
+        store.put_team(Some(&record)).unwrap();
+        assert!(
+            store.creator_key().is_err(),
+            "no creator_key column before 2003"
+        );
+    }
+    {
+        let sqlite = Arc::new(SqliteStore::open(&path, &[MIGRATIONS, &before]).unwrap());
+        // 2003 and every version after it.
+        let pending = COLLAB_MIGRATIONS.len() - before.len();
+        assert_eq!(
+            sqlite.migrate(&[MIGRATIONS, COLLAB_MIGRATIONS]).unwrap(),
+            pending
+        );
+        let store = SqliteCollabStore::new(sqlite.clone());
+        assert_eq!(store.team().unwrap(), Some(record.clone()));
+        assert_eq!(store.creator_key().unwrap(), None);
+        assert_eq!(store.me().unwrap(), Some(creator.id));
+        assert_eq!(store.members().unwrap(), vec![creator, minsu]);
+        let bumped = TeamRecord {
+            roster_version: record.roster_version + 1,
+            ..record
+        };
+        store.put_team(Some(&bumped)).unwrap();
+        assert_eq!(store.team().unwrap(), Some(bumped));
+        assert_eq!(sqlite.migrate(&[MIGRATIONS, COLLAB_MIGRATIONS]).unwrap(), 0);
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
 #[test]
 fn team_hides_removed_members_and_keeps_logins_unique() {
     let store = store();
@@ -658,7 +760,12 @@ mod outbox {
         }
         {
             let sqlite = Arc::new(SqliteStore::open(&path, &[MIGRATIONS, &before]).unwrap());
-            assert_eq!(sqlite.migrate(&[MIGRATIONS, COLLAB_MIGRATIONS]).unwrap(), 1);
+            // 2002 and every version after it.
+            let pending = COLLAB_MIGRATIONS.len() - before.len();
+            assert_eq!(
+                sqlite.migrate(&[MIGRATIONS, COLLAB_MIGRATIONS]).unwrap(),
+                pending
+            );
             let store = SqliteCollabStore::new(sqlite.clone());
             assert_eq!(store.members().unwrap(), vec![creator]);
             assert!(store.load().unwrap().is_empty());

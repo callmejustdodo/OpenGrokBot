@@ -287,7 +287,7 @@ pub async fn request(
     body: Option<&serde_json::Value>,
 ) -> io::Result<(StatusCode, Bytes)> {
     let body = body.map(serde_json::to_vec).transpose()?.map(Bytes::from);
-    super::iroh::exchange(connection, method, path, body)
+    super::iroh::exchange(connection, method, path, body, usize::MAX)
         .await
         .map_err(|failed| failed.error)
 }

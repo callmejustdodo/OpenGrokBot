@@ -81,7 +81,7 @@ Only the documentation check exists today; the rest are added by TASK-001 and mu
 | 4 · Work requests and approvals | TASK-023 to TASK-027, TASK-044 | **IC-3 = today's milestone** |
 | 5 · Complete the first version | TASK-028 to TASK-040 | **IC-4** |
 | 6 · Codex | TASK-041 | **IC-5** |
-| 7 · Without Tailscale (D-058, D-059) | TASK-045 to TASK-053 | **IC-6** |
+| 7 · Without Tailscale (D-058, D-059) | TASK-045 to TASK-054 | **IC-6** |
 
 ## Tasks
 
@@ -473,13 +473,23 @@ Added on 2026-11-20 for D-058; tracked in [issue #234](https://github.com/callme
 - Verification: `cargo test -p formation-core --features iroh`; `cargo test --workspace`.
 - Owner: B (review); written under issue #234
 
+### TASK-047: A person joins a team over iroh
+- Status: in progress
+- References: D-058, [joining](4_techspec.md#peer-transport-without-tailscale-d-058), FR-008, NFR-006
+- Prerequisites: TASK-052
+- Change locations: `crates/formation-core/src/team/` (the link's iroh form, creating, inviting and joining with an iroh identity, migration 2003), the collaboration store, `crates/formation-core/src/peer/api/iroh.rs` (guests), `crates/formation-core/src/peer/client/iroh.rs` (the join call). The transport parts are behind the `iroh` cargo feature. The migration, the link parsing and the invitee's checks of the reply are in every build.
+- Work: an invitation link that carries the creator's key; the creator's key kept with the team; guests that reach only the join endpoint, a few at a time, while an invitation is open on a team this Mac created over iroh; the invitee's join call and its checks of the reply.
+- Acceptance criteria: A creates a team and invites, B joins with the printed link, both hold the same roster, and each asks the other with no restart; a stranger gets nothing but the join endpoint, and nothing at all when no invitation is open or the team was created over the tailnet; the tailnet flow passes untouched.
+- Verification: `cargo test -p formation-core --features iroh`; `cargo test --workspace`.
+- Owner: B (review); written under issue #234
+
 | Task | Outcome | Owner | References | Prerequisites |
 | --- | --- | --- | --- | --- |
-| TASK-047 | Invitations carry the creator's key and joining works over iroh: the server lets a stranger reach only the join endpoint, a few at a time, and the team record keeps the creator's key | B | FR-008, NFR-006 | TASK-052 |
+| TASK-054 | A join over iroh waits for the creator's approval, or the link carries a strong secret: a leaked link alone must not let a stranger in | B with C and D; the contract change needs all four roles | [joining](4_techspec.md#peer-transport-without-tailscale-d-058), FR-008, NFR-006 | TASK-047 |
 | TASK-048 | A formationd setting selects the transport; Tailscale stays the default. iroh becomes a normal dependency, with the reqwest crypto-provider finding solved and the whole-workspace build checked | A with B and C | D-058, [build finding](4_techspec.md#peer-transport-without-tailscale-d-058) | TASK-047, TASK-052 |
 | TASK-049 | The app shows whether teammates are reachable without naming the tailnet | C with D | SC-002 | TASK-048 |
 | TASK-050 | Default relays are set and a team can set its own | B | D-058 | TASK-046 |
-| TASK-051 | After the two-Mac run passes, iroh is the default and setup needs no Tailscale | A, B, C | D-058, IC-6 | TASK-047 to TASK-050 |
+| TASK-051 | After the two-Mac run passes, iroh is the default and setup needs no Tailscale | A, B, C | D-058, IC-6 | TASK-047 to TASK-050, TASK-054 |
 | TASK-053 | Joining a team and masking the owner's email addresses need no GitHub CLI; a GitHub account is optional | B with A; the contract change needs all four roles | D-059, FR-008, NFR-003 | TASK-047 |
 
 **IC-6 · No Tailscale:** the two core journeys (ask a teammate's agent; request work with approval) pass between two Macs on different networks with Tailscale turned off.

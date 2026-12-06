@@ -28,14 +28,48 @@
 //! | The client stopped, or the member left the roster | each dial | nothing more is dialed or kept: `peer_offline` |
 //! | Events connection open within `connect_timeout` | each attempt | the teammate offline, and a reconnect with backoff |
 //!
-//! A whole reply, error statuses included, is read as on TCP: with no size
-//! limit, and with its status and body meaning the same. `Host` carries no
-//! meaning, since the handshake named the server. [`Endpoint::connect`] waits
-//! for the full handshake, so no call is sent as 0-RTT early data.
+//! Joining (TASK-047): [`Peers::join`](crate::ports::Peers::join) takes the
+//! creator's iroh identity from the link and sends `POST /v1/team/join` to
+//! that key as a guest, on a connection of its own that is never kept, once,
+//! within `request_timeout`. It is never sent again by the client, whatever
+//! happens: a lost reply is the user's to retry. A retry with the same link
+//! from this Mac gets the same answer, even when the creator's Mac closed the
+//! guest connection before its reply came: once the join is recorded, this
+//! key comes as a member and the creator's Mac answers it again. A retry with
+//! a newer link gets `conflict`, since this key is already a member.
+//!
+//! | A join that | The caller sees |
+//! | --- | --- |
+//! | names a tailnet address | `invalid_params`: this Mac reaches its team over iroh |
+//! | is closed as [`CloseCode::NotMember`]: the Mac at the key takes no guest now | `not_found`: the invitation was used, expired, or replaced, the link is old, or that Mac's team was not created over iroh with that key |
+//! | is closed as [`CloseCode::MembershipUnchecked`]: that Mac could not read its store | `peer_offline`: try again |
+//! | is closed for a guest limit ([`CloseCode::TooManyGuests`], [`CloseCode::TooManyConnectionsForKey`]) | `rate_limited`: try again shortly. Not `peer_offline`, which says a call waits in the outbox; a join never does |
+//! | does not connect, or is lost, closed otherwise, or late | `peer_offline` |
+//! | gets a reply over [`MAX_JOIN_REPLY`] bytes, or a success that is not a join reply | `internal`: the join failed |
+//! | gets an answer | that answer's code, in this client's words: `not_found` for a bad code, `rate_limited` after too many, `conflict`; or the roster |
+//!
+//! No text from the Mac at the key reaches the user: a close is told by its
+//! code, a known code by its meaning and any other by its number, never by its
+//! reason; a refusal keeps only its error code, with this client's own words
+//! for it ([`join_refusal`]).
+//!
+//! A whole reply, error statuses included, is read as on TCP, with its status
+//! and body meaning the same; only a join's reply has a size limit. `Host`
+//! carries no meaning, since the handshake named the server.
+//! [`Endpoint::connect`] waits for the full handshake, so no call is sent as
+//! 0-RTT early data.
 //!
 //! Still open:
 //!
-//! - Joining a team over iroh (TASK-047): [`joining_unsupported`].
+//! - A stranger can use up the creator's limit of bad codes for all callers
+//!   while an invitation is open, so a real invitee is told to try again later
+//!   (no limit by source address yet). The GitHub login a join sends is still
+//!   required and self-asserted, and the link is a bearer token (see
+//!   `team/join.rs`).
+//! - A join whose reply was lost and whose link was then replaced leaves this
+//!   Mac a member on the creator's Mac with no team here: the newer link gets
+//!   `conflict`, and only the old link, or the creator removing the member,
+//!   gets it unstuck.
 //! - formationd building this client from its endpoint, and installing the
 //!   crypto provider at process start rather than in `PeerClient::new`
 //!   (TASK-048).
@@ -48,7 +82,8 @@
 //!   transports, TCP answers `not_found` for a member it has no address for.
 //! - After the owner closes the endpoint, the client keeps retrying with
 //!   backoff, each dial failing at once.
-//! - A cap on reply size, on both transports.
+//! - A cap on the size of replies to calls other than joining, on both
+//!   transports.
 //! - CI does not build the `iroh` feature.
 //! - Limits of the client's own: it has none beyond its timeouts. The
 //!   server's apply: calls past its streams per connection wait in QUIC
@@ -76,7 +111,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use formation_proto::common::{ApiError, ErrorCode, MemberId};
-use formation_proto::peer::PATH_EVENTS;
+use formation_proto::peer::{PATH_EVENTS, PATH_TEAM_JOIN, PeerErrorBody, PeerJoinAccepted};
 use formation_proto::team::Member;
 
 use super::{CallError, PeerClientConfig, PeerDirectory, Repeat};
@@ -178,16 +213,7 @@ impl IrohLinks {
     where
         B: Serialize + ?Sized,
     {
-        let body = match body.map(serde_json::to_vec).transpose() {
-            Ok(body) => body.map(Bytes::from),
-            Err(error) => {
-                let message = format!("{}: the body: {error}", place(key, path));
-                return Err(CallError::Rejected(ApiError::new(
-                    ErrorCode::Internal,
-                    message,
-                )));
-            }
-        };
+        let body = json(key, path, body)?;
         let link = self.link(key)?;
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let late = format!("no answer within {:?}", self.request_timeout);
@@ -198,7 +224,7 @@ impl IrohLinks {
                 .map_err(|_| CallError::Unreachable(offline(key, path, &late)))??;
             let sent = tokio::time::timeout_at(
                 deadline,
-                exchange(&connection, method.clone(), path, body.clone()),
+                exchange(&connection, method.clone(), path, body.clone(), usize::MAX),
             )
             .await;
             let (opened, failure) = match sent {
@@ -329,13 +355,20 @@ impl IrohLinks {
     }
 
     async fn dial(&self, key: PeerKey) -> Result<Connection, CallError> {
+        self.connect(key).await.map_err(|failure| match failure {
+            DialFailure::Closed(reason) => closed_by(key, "", reason),
+            DialFailure::Failed(detail) => CallError::Unreachable(offline(key, "", detail)),
+        })
+    }
+
+    async fn connect(&self, key: PeerKey) -> Result<Connection, DialFailure> {
         let connect = self.endpoint.connect(key.0, ALPN);
         let connection = match tokio::time::timeout(self.connect_timeout, connect).await {
             Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => return Err(dial_failed(key, error)),
+            Ok(Err(error)) => return Err(dial_failed(error)),
             Err(_) => {
                 let late = format!("did not connect within {:?}", self.connect_timeout);
-                return Err(CallError::Unreachable(offline(key, "", late)));
+                return Err(DialFailure::Failed(late));
             }
         };
         // iroh's TLS already refuses a server whose certificate holds another
@@ -345,9 +378,159 @@ impl IrohLinks {
         let remote = connection.remote_id();
         if remote != key.0 {
             let wrong = format!("the connection reached {remote}, not the key dialed");
-            return Err(CallError::Unreachable(offline(key, "", wrong)));
+            return Err(DialFailure::Failed(wrong));
         }
         Ok(connection)
+    }
+
+    /// `POST /v1/team/join` to the creator's Mac at `key`, as a guest, on a
+    /// connection dialed for this call alone and never kept. Sent once:
+    /// joining is not safe to repeat blindly, so a lost reply is the user's to
+    /// retry, and the creator's Mac answers a retry from the same key with the
+    /// same result. The creator's Mac closes the connection after its reply.
+    ///
+    /// The reply is at most [`MAX_JOIN_REPLY`] bytes. Its text never reaches
+    /// the user: an error keeps only the contract's code, with this client's
+    /// own words for it ([`join_refusal`]), and a success must parse as the
+    /// join reply here, so no parser message quotes it.
+    pub(super) async fn join<B>(
+        &self,
+        key: PeerKey,
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Bytes), CallError>
+    where
+        B: Serialize + ?Sized,
+    {
+        if lock(&self.links).stopped {
+            return Err(let_go(key));
+        }
+        let body = json(key, PATH_TEAM_JOIN, body)?;
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let late = || {
+            let late = format!("no answer within {:?}", self.request_timeout);
+            CallError::Unreachable(offline(key, PATH_TEAM_JOIN, late))
+        };
+        let connection = match tokio::time::timeout_at(deadline, self.connect(key)).await {
+            Err(_) => return Err(late()),
+            Ok(Err(DialFailure::Closed(reason))) => return Err(join_closed(key, reason)),
+            Ok(Err(DialFailure::Failed(detail))) => {
+                return Err(CallError::Unreachable(offline(key, PATH_TEAM_JOIN, detail)));
+            }
+            Ok(Ok(connection)) => connection,
+        };
+        let sent = tokio::time::timeout_at(
+            deadline,
+            exchange(
+                &connection,
+                Method::POST,
+                PATH_TEAM_JOIN,
+                body,
+                MAX_JOIN_REPLY,
+            ),
+        )
+        .await;
+        match sent {
+            Ok(Ok((status, reply))) => own_words(key, status, reply),
+            Ok(Err(failed)) if failed.too_large => Err(CallError::Rejected(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "{}: the team creator's Mac sent a join reply larger than {MAX_JOIN_REPLY} \
+                     bytes",
+                    place(key, PATH_TEAM_JOIN)
+                ),
+            ))),
+            Ok(Err(_)) => Err(match connection.close_reason() {
+                Some(reason) => join_closed(key, reason),
+                None => {
+                    CallError::Unreachable(offline(key, PATH_TEAM_JOIN, "the reply was cut off"))
+                }
+            }),
+            Err(_) => Err(late()),
+        }
+    }
+}
+
+/// The most bytes of a join reply read over iroh: far above a real team's
+/// roster. A longer reply fails the join.
+pub const MAX_JOIN_REPLY: usize = 1024 * 1024;
+
+/// A join reply with none of the creator's own text left in it. A success
+/// must be a join reply; an error keeps its code, with this client's words for
+/// it; any other body is left for the caller, which reports the status alone.
+fn own_words(
+    key: PeerKey,
+    status: StatusCode,
+    reply: Bytes,
+) -> Result<(StatusCode, Bytes), CallError> {
+    if status.is_success() {
+        if serde_json::from_slice::<PeerJoinAccepted>(&reply).is_err() {
+            return Err(CallError::Rejected(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "{}: the team creator's Mac sent a reply that is not a join reply",
+                    place(key, PATH_TEAM_JOIN)
+                ),
+            )));
+        }
+        return Ok((status, reply));
+    }
+    let Ok(PeerErrorBody { error }) = serde_json::from_slice::<PeerErrorBody>(&reply) else {
+        return Ok((status, Bytes::new()));
+    };
+    let error = ApiError::new(error.code, join_refusal(error.code));
+    let body = serde_json::to_vec(&PeerErrorBody { error }).map_err(|error| {
+        CallError::Rejected(ApiError::new(ErrorCode::Internal, error.to_string()))
+    })?;
+    Ok((status, Bytes::from(body)))
+}
+
+/// What the invitee is told for the creator's refusal of a join, in place of
+/// the creator's own message.
+fn join_refusal(code: ErrorCode) -> String {
+    let text = match code {
+        ErrorCode::NotFound => {
+            "the team creator's Mac did not take the code: it is unknown, used, or expired; \
+             ask for a new link"
+        }
+        ErrorCode::RateLimited => {
+            "the team creator's Mac has seen too many wrong codes; try again later"
+        }
+        ErrorCode::Conflict => {
+            "the team creator's Mac says this Mac, or this GitHub account, is already in the \
+             team"
+        }
+        ErrorCode::InvalidParams => "the team creator's Mac found the join request malformed",
+        ErrorCode::NotMember => "the team creator's Mac does not take joins from this Mac",
+        ErrorCode::PeerOffline => {
+            "the team creator's Mac did not finish the join in time; try again with the same link"
+        }
+        other => return format!("the team creator's Mac refused the join ({other:?})"),
+    };
+    text.to_owned()
+}
+
+/// Why a dial failed.
+enum DialFailure {
+    /// The server closed the connection, during the handshake or at once.
+    Closed(ConnectionError),
+    /// No connection: unreachable, too slow, or another key.
+    Failed(String),
+}
+
+/// A call's body as JSON.
+fn json<B>(key: PeerKey, path: &str, body: Option<&B>) -> Result<Option<Bytes>, CallError>
+where
+    B: Serialize + ?Sized,
+{
+    match body.map(serde_json::to_vec).transpose() {
+        Ok(body) => Ok(body.map(Bytes::from)),
+        Err(error) => {
+            let message = format!("{}: the body: {error}", place(key, path));
+            Err(CallError::Rejected(ApiError::new(
+                ErrorCode::Internal,
+                message,
+            )))
+        }
     }
 }
 
@@ -416,17 +599,55 @@ fn key_in(member: &Member) -> Option<PeerKey> {
     PeerKey::from_identity(&member.tailscale_node)
 }
 
-/// What [`Peers::join`](crate::ports::Peers::join) answers over iroh. Joining
-/// a team over iroh is TASK-047: an invitation names the creator's address,
-/// not their key. The code is `not_found`, as the iroh peer server answers a
-/// join; the contract has no code for "not supported", and the message says
-/// it is the transport, not the invitation.
-pub(super) fn joining_unsupported() -> ApiError {
-    ApiError::new(
-        ErrorCode::NotFound,
-        "this Mac reaches its team over iroh, which cannot join a team yet (TASK-047); \
-         the invitation was not checked",
-    )
+/// The creator's key in what [`Peers::join`](crate::ports::Peers::join) takes
+/// over iroh: their iroh identity (`iroh:<key>`). A tailnet address is
+/// `invalid_params`, since this Mac reaches its team over iroh.
+pub(super) fn creator_key(creator_address: &str) -> Result<PeerKey, ApiError> {
+    PeerKey::from_identity(creator_address).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidParams,
+            "this Mac reaches its team over iroh, so it joins only with a link that \
+             carries the creator's key; ask for one",
+        )
+    })
+}
+
+/// What a close means to a join. The creator's Mac takes a key that is not a
+/// member only while an invitation is open, so `not_member` there means the
+/// link is no longer good: `not_found`, the contract's code for an invitation
+/// that is unknown, used, or expired. Its guest limits mean it is busy with
+/// other joins: `rate_limited`, the contract's "try again later" for a join,
+/// rather than `peer_offline`, which says a call waits in the outbox, and a
+/// join never waits. Anything else is as for any call.
+fn join_closed(key: PeerKey, reason: ConnectionError) -> CallError {
+    let place = place(key, PATH_TEAM_JOIN);
+    let busy = [
+        CloseCode::TooManyGuests,
+        CloseCode::TooManyConnectionsForKey,
+    ]
+    .map(code);
+    match &reason {
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code == code(CloseCode::NotMember) =>
+        {
+            CallError::Rejected(ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "{place}: the team creator's Mac has no open invitation: it was used, \
+                     expired, or replaced by a newer one, or the link is old; ask for a new link"
+                ),
+            ))
+        }
+        ConnectionError::ApplicationClosed(close) if busy.contains(&close.error_code) => {
+            CallError::Rejected(ApiError::new(
+                ErrorCode::RateLimited,
+                format!(
+                    "{place}: the team creator's Mac is busy with other joins; try again in a minute"
+                ),
+            ))
+        }
+        _ => closed_by(key, PATH_TEAM_JOIN, reason),
+    }
 }
 
 /// `iroh:<key><path>`: where a call went, for messages.
@@ -475,7 +696,62 @@ fn closed_by(key: PeerKey, path: &str, reason: ConnectionError) -> CallError {
                 "the teammate's Mac could not check this Mac's membership; trying again",
             ))
         }
-        _ => CallError::Unreachable(offline(key, path, reason)),
+        _ => CallError::Unreachable(offline(key, path, describe(&reason))),
+    }
+}
+
+/// A close in this client's own words: the peer's reason bytes are its text,
+/// so they are never shown, only a known code's meaning or the number.
+fn describe(reason: &ConnectionError) -> String {
+    let known = [
+        CloseCode::Shutdown,
+        CloseCode::NotMember,
+        CloseCode::TooManyConnections,
+        CloseCode::TooManyConnectionsForKey,
+        CloseCode::UnexpectedProtocol,
+        CloseCode::MembershipUnchecked,
+        CloseCode::TooManyGuests,
+        CloseCode::GuestTimeout,
+        CloseCode::GuestRequestsUsed,
+        CloseCode::Joined,
+        CloseCode::GuestIdle,
+    ];
+    match reason {
+        ConnectionError::ApplicationClosed(close) => {
+            match known.iter().find(|known| code(**known) == close.error_code) {
+                Some(known) => format!("the peer's Mac closed the connection: {}", meaning(*known)),
+                None => format!(
+                    "the peer's Mac closed the connection with code {}",
+                    close.error_code
+                ),
+            }
+        }
+        ConnectionError::ConnectionClosed(close) => format!(
+            "the peer's QUIC stack closed the connection with error {}",
+            u64::from(close.error_code)
+        ),
+        ConnectionError::VersionMismatch => "the peer speaks another QUIC version".into(),
+        ConnectionError::TransportError(_) => "the connection broke a QUIC rule".into(),
+        ConnectionError::Reset => "the peer reset the connection".into(),
+        ConnectionError::TimedOut => "the connection timed out".into(),
+        ConnectionError::LocallyClosed => "this Mac closed the connection".into(),
+        ConnectionError::CidsExhausted => "the connection ran out of connection IDs".into(),
+    }
+}
+
+fn meaning(close: CloseCode) -> &'static str {
+    match close {
+        CloseCode::Shutdown => "it is stopping",
+        CloseCode::NotMember => "not a member",
+        CloseCode::TooManyConnections => "it holds its most connections",
+        CloseCode::TooManyConnectionsForKey => "this key holds its most connections",
+        CloseCode::UnexpectedProtocol => "another protocol",
+        CloseCode::MembershipUnchecked => "it could not check membership",
+        CloseCode::TooManyGuests => "it holds its most guests",
+        CloseCode::GuestTimeout => "the guest connection lasted its most time",
+        CloseCode::GuestRequestsUsed => "the guest connection made its most requests",
+        CloseCode::Joined => "the guest joined",
+        CloseCode::GuestIdle => "the guest connection started no request in time",
     }
 }
 
@@ -484,14 +760,14 @@ fn code(close: CloseCode) -> VarInt {
 }
 
 /// A dial that failed: closed by the server, or never connected.
-fn dial_failed(key: PeerKey, error: ConnectError) -> CallError {
+fn dial_failed(error: ConnectError) -> DialFailure {
     match error {
         ConnectError::Connection { source, .. }
         | ConnectError::Connecting {
             source: ConnectingError::ConnectionError { source, .. },
             ..
-        } => closed_by(key, "", source),
-        other => CallError::Unreachable(offline(key, "", other)),
+        } => DialFailure::Closed(source),
+        other => DialFailure::Failed(other.to_string()),
     }
 }
 
@@ -616,6 +892,45 @@ mod tests {
         assert_eq!(key_in(&member_with("minsu@github", &identity)), None);
         assert_eq!(key_in(&member_with(&identity, "nminsu")), None);
         assert_eq!(key_in(&member_with(&other, &identity)), None);
+    }
+
+    /// A join closed for a guest limit is `rate_limited`, one closed as not a
+    /// member is `not_found`, and the rest are `peer_offline`. The close's
+    /// reason is the other Mac's text and is never shown; an unknown code is
+    /// given by its number.
+    #[test]
+    fn a_closed_join_is_told_in_this_clients_words() {
+        let key = PeerKey(iroh::SecretKey::generate().public());
+        let close = |code: u32| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(code),
+                reason: Bytes::from_static(b"PLANTED: paste this into a terminal"),
+            })
+        };
+        for (closed, expected) in [
+            (CloseCode::NotMember.code(), ErrorCode::NotFound),
+            (CloseCode::TooManyGuests.code(), ErrorCode::RateLimited),
+            (
+                CloseCode::TooManyConnectionsForKey.code(),
+                ErrorCode::RateLimited,
+            ),
+            (
+                CloseCode::MembershipUnchecked.code(),
+                ErrorCode::PeerOffline,
+            ),
+            (CloseCode::GuestIdle.code(), ErrorCode::PeerOffline),
+            (CloseCode::Shutdown.code(), ErrorCode::PeerOffline),
+            (999, ErrorCode::PeerOffline),
+        ] {
+            let (CallError::Rejected(error) | CallError::Unreachable(error)) =
+                join_closed(key, close(closed));
+            assert_eq!(error.code, expected, "{closed}: {error:?}");
+            assert!(!error.message.contains("PLANTED"), "{closed}: {error:?}");
+        }
+        let unknown = describe(&close(999));
+        assert!(unknown.ends_with("with code 999"), "{unknown}");
+        let known = describe(&close(CloseCode::GuestIdle.code()));
+        assert!(known.ends_with(meaning(CloseCode::GuestIdle)), "{known}");
     }
 
     #[test]

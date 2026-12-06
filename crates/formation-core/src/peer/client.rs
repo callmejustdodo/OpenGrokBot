@@ -26,7 +26,7 @@
 //! - [`PeerClient::new_iroh`], with the `iroh` feature (TASK-052): HTTP/1.1
 //!   and WebSocket over the QUIC streams of one connection per teammate,
 //!   dialed by the key in their roster entry. `client/iroh.rs` holds its rules
-//!   and what is still open; joining a team over iroh is TASK-047.
+//!   and what is still open, joining a team as a guest included (TASK-047).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -68,6 +68,8 @@ use crate::ports::{Peers, Result};
 
 #[cfg(feature = "iroh")]
 mod iroh;
+#[cfg(feature = "iroh")]
+pub use self::iroh::MAX_JOIN_REPLY;
 
 /// The roster as this Mac knows it, and where each teammate's peer server is.
 /// formationd backs it with the team store and Tailscale (a member record holds
@@ -161,8 +163,8 @@ impl PeerClient {
     /// in their roster entry (`tailscale_node`, see
     /// [`PeerKey::from_identity`](super::iroh::PeerKey::from_identity)). Pass
     /// the endpoint the peer server accepts on; the client never closes it.
-    /// Joining a team over iroh is TASK-047: [`Peers::join`] answers
-    /// `not_found` here.
+    /// [`Peers::join`] takes the creator's iroh identity (`iroh:<key>`) as the
+    /// address and joins as a guest.
     #[cfg(feature = "iroh")]
     pub fn new_iroh(
         endpoint: ::iroh::Endpoint,
@@ -298,9 +300,9 @@ impl Drop for PeerClient {
 
 #[async_trait]
 impl Peers for PeerClient {
-    /// Over iroh this answers `not_found`: joining a team over iroh is
-    /// TASK-047, which puts the creator's key in the invitation in place of
-    /// their address.
+    /// Over iroh `creator_address` is the creator's iroh identity
+    /// (`iroh:<key>`): the call goes once, as a guest, on a connection of its
+    /// own (`client/iroh.rs`).
     async fn join(&self, creator_address: &str, join: PeerJoin) -> Result<PeerJoinAccepted> {
         let route = self.inner.http.join_route(creator_address)?;
         let http = &self.inner.http;
@@ -749,6 +751,9 @@ enum Route {
     /// A path on the peer server at a key.
     #[cfg(feature = "iroh")]
     Iroh(super::iroh::PeerKey, String),
+    /// `POST /v1/team/join` to the creator's Mac at a key, as a guest.
+    #[cfg(feature = "iroh")]
+    Join(super::iroh::PeerKey),
 }
 
 impl fmt::Display for Route {
@@ -757,6 +762,8 @@ impl fmt::Display for Route {
             Self::Url(url) => f.write_str(url),
             #[cfg(feature = "iroh")]
             Self::Iroh(key, path) => f.write_str(&self::iroh::place(*key, path)),
+            #[cfg(feature = "iroh")]
+            Self::Join(key) => f.write_str(&self::iroh::place(*key, PATH_TEAM_JOIN)),
         }
     }
 }
@@ -793,7 +800,7 @@ impl Http {
                 peer_address(creator_address)
             ))),
             #[cfg(feature = "iroh")]
-            Transport::Iroh(_) => Err(self::iroh::joining_unsupported()),
+            Transport::Iroh(_) => self::iroh::creator_key(creator_address).map(Route::Join),
         }
     }
 
@@ -857,6 +864,9 @@ impl Http {
             (Transport::Iroh(links), Route::Iroh(key, path), repeat) => {
                 links.exchange(*key, method, path, body, repeat).await?
             }
+            // Never sent twice, whatever `repeat` says.
+            #[cfg(feature = "iroh")]
+            (Transport::Iroh(links), Route::Join(key), _) => links.join(*key, body).await?,
             #[cfg(feature = "iroh")]
             _ => {
                 return Err(CallError::Rejected(ApiError::new(

@@ -15,6 +15,10 @@ use formation_proto::team::{Member, MemberRole};
 
 use crate::ports::Result;
 
+/// The most members a joined roster may list: far above any real team, so a
+/// longer one is a bad reply rather than a team.
+pub const MAX_ROSTER_MEMBERS: usize = 1000;
+
 /// One roster change, on the Mac where it was made or applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterChange {

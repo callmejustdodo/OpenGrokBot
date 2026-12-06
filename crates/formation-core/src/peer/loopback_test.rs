@@ -610,6 +610,7 @@ impl Instance {
                 let deps = IrohApiDeps {
                     policy: self.authority.clone(),
                     team: self.roster.clone(),
+                    join: None,
                     ask: Some(ask),
                     requests: Some(requests),
                     hub: self.hub.clone(),
@@ -1945,25 +1946,62 @@ mod iroh_only {
         close(a, b).await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn joining_over_iroh_is_not_supported_yet() {
-        let (a, mut b) = instances(Via::Iroh).await;
-        b.serve().await;
-        let join = PeerJoin {
-            code: "fmn1-ok".into(),
+    fn peer_join() -> PeerJoin {
+        PeerJoin {
+            code: "7F3K-Q9PX".into(),
             github_login: "jisoo".into(),
             display_name: "Jisoo".into(),
-        };
+        }
+    }
 
-        let refused = a.client.join("127.0.0.1", join).await.unwrap_err();
+    /// Over iroh the creator is reached by the key a link carries; a tailnet
+    /// address is not dialed at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joining_with_a_tailnet_address_over_iroh_is_invalid_params() {
+        let (a, mut b) = instances(Via::Iroh).await;
+        b.serve().await;
+
+        let refused = a.client.join("127.0.0.1", peer_join()).await.unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert!(refused.message.contains("over iroh"), "{refused:?}");
+        assert_eq!(b.stats().connections_admitted, 0, "nothing was dialed");
+        assert_eq!(b.stats().guests_admitted, 0);
+        close(a, b).await;
+    }
+
+    /// B serves no joins and has no invitation open, so A's key, which B does
+    /// not hold as a member, is closed out as a stranger.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_to_a_creator_with_no_open_invitation_is_not_found() {
+        let (a, mut b) = instances(Via::Iroh).await;
+        b.roster.remove_member(a.id(), now()).unwrap();
+        b.serve().await;
+        let creator = b.me.tailscale_node.clone();
+
+        let refused = a.client.join(&creator, peer_join()).await.unwrap_err();
 
         assert_eq!(refused.code, ErrorCode::NotFound);
-        assert!(refused.message.contains("TASK-047"), "{refused:?}");
         assert!(
-            refused.message.contains("invitation was not checked"),
-            "not to be read as an unknown invitation: {refused:?}"
+            refused.message.contains("no open invitation"),
+            "{refused:?}"
         );
-        assert_eq!(b.stats().connections_admitted, 0, "nothing was dialed");
+        let stats = b.stats();
+        assert!(stats.refused_not_member >= 1);
+        assert_eq!(stats.guests_admitted, 0);
+        close(a, b).await;
+    }
+
+    /// B's endpoint is up but serves nothing, so the dial waits out the
+    /// connect timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_to_a_creator_that_cannot_be_reached_is_offline() {
+        let (a, b) = instances(Via::Iroh).await;
+        let creator = b.me.tailscale_node.clone();
+
+        let refused = a.client.join(&creator, peer_join()).await.unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::PeerOffline);
         close(a, b).await;
     }
 }

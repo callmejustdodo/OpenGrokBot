@@ -3,7 +3,8 @@
 
 use std::future::Future;
 use std::net::Ipv4Addr;
-use std::time::Instant;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts};
@@ -15,13 +16,14 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use formation_proto::ask::Question;
-use formation_proto::common::{AgentId, MemberId, QuestionId};
+use formation_proto::common::{AgentId, MemberId, QuestionId, Timestamp};
 use formation_proto::peer::{
-    AgentsResponse, PATH_AGENTS, PATH_ASK, PATH_EVENTS, PATH_TEAM, PATH_TEAM_JOIN, PeerAsk,
-    PeerAskAccepted, PeerEvent, PeerJoin, PeerQuestionAction, RosterResponse, SharedAgentView,
+    AgentsResponse, PATH_AGENTS, PATH_ASK, PATH_EVENTS, PATH_REQUESTS, PATH_TEAM, PATH_TEAM_JOIN,
+    PeerAsk, PeerAskAccepted, PeerEvent, PeerJoin, PeerQuestionAction, RosterResponse,
+    SharedAgentView,
 };
 use formation_proto::policy::{Caller, PolicyVerdict, ToolCall, Visibility};
-use formation_proto::team::{Member, MemberRole};
+use formation_proto::team::{Invitation, Member, MemberRole};
 
 use super::super::routes::Identified;
 use super::*;
@@ -30,9 +32,13 @@ use crate::peer::iroh_spike::{request, websocket};
 use crate::peer::loopback_test::{Roster, TestAsk, TestPolicy, agent, member, peer_ask};
 use crate::peer::outbox::now;
 use crate::policy::TeamPolicy;
-use crate::ports::ToolContext;
-use crate::testkit::MemoryStore;
-use crate::testkit::collab::{MemoryCollabStore, samples};
+use crate::ports::{TeamRecord, ToolContext};
+use crate::team::{
+    IrohSelf, JoinLimit, LocalIdentity, TailnetSelf, TeamConfig, TeamJoinEndpoint, TeamService,
+    forward_roster, system_clock,
+};
+use crate::testkit::collab::{FakePeers, MemoryCollabStore, samples};
+use crate::testkit::{MemoryStore, RecordingEventSink};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -130,6 +136,7 @@ impl Mac {
         IrohApiDeps {
             policy: self.authority.clone(),
             team: self.roster.clone(),
+            join: None,
             ask: Some(self.ask.clone()),
             requests: None,
             hub: self.hub.clone(),
@@ -496,6 +503,7 @@ async fn the_team_policy_serves_a_member_recorded_with_the_iroh_identity() {
             Arc::new(MemoryStore::default()),
         )),
         team: collab.clone(),
+        join: None,
         ask: None,
         requests: None,
         hub: PeerEventHub::new(),
@@ -796,6 +804,13 @@ async fn a_config_with_a_zero_limit_or_timeout_is_refused() {
             },
             "request_timeout",
         ),
+        (
+            IrohApiConfig {
+                guest_first_request: Duration::ZERO,
+                ..IrohApiConfig::default()
+            },
+            "guest_first_request",
+        ),
     ] {
         let Err(error) = IrohPeerApi::serve(mac.endpoint.clone(), config, mac.deps()) else {
             panic!("a zero {field} was accepted");
@@ -1065,4 +1080,1110 @@ async fn a_request_without_the_iroh_caller_is_not_identified_by_its_address() {
     let identified = Identified::from_request_parts(&mut parts(caller), &state).await;
     assert_eq!(identified.ok().map(|identified| identified.0), Some(whois));
     mac.stop([]).await;
+}
+
+// ---------------------------------------------------------------------------
+// Guests (TASK-047)
+// ---------------------------------------------------------------------------
+
+/// The guest router has only the join route, so even a member's identity
+/// reaches nothing else through it, while the member router serves it. A
+/// stranger alone could not show the difference: the member router refuses a
+/// stranger too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guest_router_serves_nothing_but_joining_whoever_calls() {
+    use hyper::service::Service as _;
+
+    let client = endpoint().await;
+    let minsu = member_of(&client, "minsu");
+    let mac = Mac::new(&[&minsu]).await;
+    let (_stop, stopped) = watch::channel(false);
+    let state = api_state(mac.deps(), Duration::from_secs(15), stopped);
+    let caller = IrohCaller(whois_for(PeerKey(client.id())));
+    let answer = |router: Router, method: Method, path: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(caller.clone())
+            .body(Body::empty())
+            .expect("request");
+        TowerToHyperService::new(router).call(request)
+    };
+
+    let member = answer(routes::router(state.clone()), Method::GET, PATH_AGENTS)
+        .await
+        .expect("an answer");
+    assert_eq!(member.status(), StatusCode::OK, "a member's own router");
+    for (method, path) in [
+        (Method::GET, PATH_AGENTS),
+        (Method::GET, PATH_TEAM),
+        (Method::GET, PATH_EVENTS),
+        (Method::GET, PATH_TEAM_JOIN),
+    ] {
+        let reply = answer(guest_router(state.clone()), method.clone(), path)
+            .await
+            .expect("an answer");
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    mac.stop([client]).await;
+}
+
+/// This Mac over iroh, for the team service.
+struct IrohMe {
+    identity: String,
+}
+
+impl LocalIdentity for IrohMe {
+    fn tailnet_self(&self) -> Result<TailnetSelf> {
+        Err(ApiError::new(
+            ErrorCode::Internal,
+            "Tailscale is not running",
+        ))
+    }
+
+    fn github_login(&self) -> Result<String> {
+        Ok("dohyeon".into())
+    }
+
+    fn iroh_self(&self) -> Result<Option<IrohSelf>> {
+        Ok(Some(IrohSelf {
+            identity: self.identity.clone(),
+        }))
+    }
+}
+
+/// This Mac on the tailnet, with no iroh key.
+struct TailnetMe;
+
+impl LocalIdentity for TailnetMe {
+    fn tailnet_self(&self) -> Result<TailnetSelf> {
+        Ok(TailnetSelf {
+            whois: WhoIs {
+                login: "dohyeon@example.com".into(),
+                node: "nDOHYEON".into(),
+            },
+            host: "dohyeon-mbp.tail0000.ts.net".into(),
+        })
+    }
+
+    fn github_login(&self) -> Result<String> {
+        Ok("dohyeon".into())
+    }
+
+    fn iroh_self(&self) -> Result<Option<IrohSelf>> {
+        Ok(None)
+    }
+}
+
+/// [`TeamJoinEndpoint`], counting the calls that reach it and holding each
+/// at a gate while the gate is shut. The join runs in a task of its own, as
+/// the blocking pool runs it in formationd, so a caller that goes away does
+/// not stop it.
+struct CountedJoin {
+    inner: Arc<TeamJoinEndpoint<MemoryCollabStore>>,
+    calls: AtomicUsize,
+    open: watch::Sender<bool>,
+    entered: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl JoinEndpoint for CountedJoin {
+    async fn join(&self, whois: WhoIs, join: PeerJoin) -> Result<PeerJoinAccepted> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.entered.send(());
+        let mut open = self.open.subscribe();
+        let inner = self.inner.clone();
+        let task = tokio::spawn(async move {
+            let _ = open.wait_for(|open| *open).await;
+            inner.join(whois, join).await
+        });
+        task.await.expect("the join's task")
+    }
+}
+
+/// The team repo the server reads, failing one named read while told to.
+struct FlakyTeam {
+    inner: Arc<MemoryCollabStore>,
+    failing: Mutex<Option<&'static str>>,
+}
+
+impl FlakyTeam {
+    fn fail(&self, read: Option<&'static str>) {
+        *lock(&self.failing) = read;
+    }
+
+    fn check(&self, read: &str) -> Result<()> {
+        match *lock(&self.failing) {
+            Some(failing) if failing == read => {
+                Err(ApiError::new(ErrorCode::Internal, "the database is locked"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl TeamRepo for FlakyTeam {
+    fn me(&self) -> Result<Option<MemberId>> {
+        self.inner.me()
+    }
+
+    fn set_me(&self, id: MemberId) -> Result<()> {
+        self.inner.set_me(id)
+    }
+
+    fn team(&self) -> Result<Option<TeamRecord>> {
+        self.check("team")?;
+        self.inner.team()
+    }
+
+    fn put_team(&self, team: Option<&TeamRecord>) -> Result<()> {
+        self.inner.put_team(team)
+    }
+
+    fn members(&self) -> Result<Vec<Member>> {
+        self.inner.members()
+    }
+
+    fn member(&self, id: MemberId) -> Result<Option<Member>> {
+        self.inner.member(id)
+    }
+
+    fn member_by_tailscale(&self, login: &str) -> Result<Option<Member>> {
+        self.check("member_by_tailscale")?;
+        self.inner.member_by_tailscale(login)
+    }
+
+    fn put_member(&self, member: &Member) -> Result<()> {
+        self.inner.put_member(member)
+    }
+
+    fn remove_member(&self, id: MemberId, at: Timestamp) -> Result<()> {
+        self.inner.remove_member(id, at)
+    }
+
+    fn put_invitation(&self, invitation: &Invitation) -> Result<()> {
+        self.inner.put_invitation(invitation)
+    }
+
+    fn invitation_by_code(&self, code: &str) -> Result<Option<Invitation>> {
+        self.check("invitation_by_code")?;
+        self.inner.invitation_by_code(code)
+    }
+
+    fn creator_key(&self) -> Result<Option<String>> {
+        self.check("creator_key")?;
+        self.inner.creator_key()
+    }
+
+    fn put_team_with_key(&self, team: &TeamRecord, creator_key: &str) -> Result<()> {
+        self.inner.put_team_with_key(team, creator_key)
+    }
+}
+
+/// How the creator's team was made, as the server sees it.
+#[derive(Clone, Copy)]
+enum Founded {
+    /// Over iroh with this endpoint's key: the one case guests come in.
+    HereOverIroh,
+    /// Over iroh with another key, as before this Mac's key was recreated.
+    WithAnotherKey,
+    OnTheTailnet,
+}
+
+struct Setup {
+    config: IrohApiConfig,
+    join_limit: JoinLimit,
+    founded: Founded,
+    serves_joins: bool,
+}
+
+impl Setup {
+    fn new(config: IrohApiConfig) -> Self {
+        Self {
+            config,
+            join_limit: JoinLimit::default(),
+            founded: Founded::HereOverIroh,
+            serves_joins: true,
+        }
+    }
+}
+
+/// The creator's Mac as formationd runs it over iroh: the team service, the
+/// real policy, in-memory stores, `forward_roster` into the hub, and join and
+/// ask handlers that count their calls.
+struct Creator {
+    endpoint: Endpoint,
+    team: Arc<TeamService<MemoryCollabStore>>,
+    collab: Arc<MemoryCollabStore>,
+    /// What the server reads the team through.
+    store: Arc<FlakyTeam>,
+    joins: Arc<CountedJoin>,
+    /// One message each time a join reaches the handler.
+    entered: tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
+    /// One message after each roster change has reached the hub.
+    rosters: tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
+    asked: Arc<TestAsk>,
+    hub: PeerEventHub,
+    forward: tokio::task::JoinHandle<()>,
+    api: Option<IrohPeerApi>,
+}
+
+impl Creator {
+    async fn start(config: IrohApiConfig) -> Self {
+        Self::with(Setup::new(config)).await
+    }
+
+    async fn with_limit(config: IrohApiConfig, join_limit: JoinLimit) -> Self {
+        Self::with(Setup {
+            join_limit,
+            ..Setup::new(config)
+        })
+        .await
+    }
+
+    async fn with(setup: Setup) -> Self {
+        let endpoint = endpoint().await;
+        let collab = Arc::new(MemoryCollabStore::new());
+        let identity: Arc<dyn LocalIdentity> = match setup.founded {
+            Founded::HereOverIroh => Arc::new(IrohMe {
+                identity: whois_for(PeerKey(endpoint.id())).node,
+            }),
+            Founded::WithAnotherKey => Arc::new(IrohMe {
+                identity: whois_for(PeerKey(SecretKey::generate().public())).node,
+            }),
+            Founded::OnTheTailnet => Arc::new(TailnetMe),
+        };
+        let team = Arc::new(TeamService::new(
+            collab.clone(),
+            identity,
+            Arc::new(FakePeers::new(MemberId::generate())),
+            Arc::new(RecordingEventSink::default()),
+            system_clock(),
+            TeamConfig {
+                join_limit: setup.join_limit,
+                ..TeamConfig::default()
+            },
+        ));
+        team.create(Some("Dohyeon")).expect("create");
+        let hub = PeerEventHub::new();
+        let (roster_tx, rosters) = mpsc::unbounded_channel();
+        let forward = forward_roster(team.clone(), hub.clone(), move || {
+            let _ = roster_tx.send(());
+        });
+        let asked = Arc::new(TestAsk {
+            hub: hub.clone(),
+            questions: Mutex::new(HashMap::new()),
+            calls: Mutex::new(0),
+        });
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let joins = Arc::new(CountedJoin {
+            inner: Arc::new(TeamJoinEndpoint::new(team.clone())),
+            calls: AtomicUsize::new(0),
+            open: watch::Sender::new(true),
+            entered: entered_tx,
+        });
+        let store = Arc::new(FlakyTeam {
+            inner: collab.clone(),
+            failing: Mutex::new(None),
+        });
+        let join: Option<Arc<dyn JoinEndpoint>> = if setup.serves_joins {
+            Some(joins.clone())
+        } else {
+            None
+        };
+        let deps = IrohApiDeps {
+            policy: Arc::new(TeamPolicy::new(
+                collab.clone(),
+                Arc::new(MemoryStore::default()),
+            )),
+            team: store.clone(),
+            join,
+            ask: Some(asked.clone()),
+            requests: None,
+            hub: hub.clone(),
+        };
+        let api = IrohPeerApi::serve(endpoint.clone(), setup.config, deps).expect("serve");
+        Self {
+            endpoint,
+            team,
+            collab,
+            store,
+            joins,
+            entered: tokio::sync::Mutex::new(entered),
+            rosters: tokio::sync::Mutex::new(rosters),
+            asked,
+            hub,
+            forward,
+            api: Some(api),
+        }
+    }
+
+    /// A new invitation's code.
+    fn invite(&self) -> String {
+        self.team.invite().expect("invite").code
+    }
+
+    fn stats(&self) -> IrohApiStats {
+        self.api.as_ref().expect("serving").stats()
+    }
+
+    fn joins(&self) -> usize {
+        self.joins.calls.load(Ordering::SeqCst)
+    }
+
+    /// Joins that reach the handler wait until [`Creator::release_joins`].
+    fn hold_joins(&self) {
+        self.joins.open.send_replace(false);
+    }
+
+    fn release_joins(&self) {
+        self.joins.open.send_replace(true);
+    }
+
+    /// Until the next join reaches the handler.
+    async fn join_entered(&self) {
+        let mut entered = self.entered.lock().await;
+        within("a join reaching the handler", entered.recv())
+            .await
+            .expect("the join handler");
+    }
+
+    /// Until the next roster change has reached the hub.
+    async fn roster_changed(&self) {
+        let mut rosters = self.rosters.lock().await;
+        within("a roster change", rosters.recv())
+            .await
+            .expect("forward_roster");
+    }
+
+    /// Until `ended` guest connections in all have given their slots back.
+    async fn guests_ended(&self, ended: u64) {
+        within("the guest slot given back", async {
+            while self.stats().guests_ended < ended {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    /// A member whose key is `client`'s, put straight into the roster.
+    fn add_member(&self, client: &Endpoint, login: &str) {
+        self.collab
+            .put_member(&member_of(client, login))
+            .expect("put");
+        self.hub.recheck_members();
+    }
+
+    async fn connect(&self, client: &Endpoint) -> Connection {
+        within("connect", client.connect(self.endpoint.addr(), ALPN))
+            .await
+            .expect("connect")
+    }
+
+    async fn stop(mut self, clients: impl IntoIterator<Item = Endpoint>) {
+        self.forward.abort();
+        if let Some(api) = self.api.take() {
+            within("shutdown", api.shutdown()).await;
+        }
+        for client in clients {
+            within("client close", client.close()).await;
+        }
+        within("close", self.endpoint.close()).await;
+    }
+}
+
+async fn join(connection: &Connection, code: &str, github_login: &str) -> Reply {
+    let body = serde_json::to_value(PeerJoin {
+        code: code.into(),
+        github_login: github_login.into(),
+        display_name: github_login.into(),
+    })
+    .expect("JSON");
+    let call = request(connection, Method::POST, PATH_TEAM_JOIN, Some(&body));
+    within("POST /v1/team/join", call).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_is_a_guest_only_while_an_invitation_is_open() {
+    let stranger = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+
+    assert_closed_with(
+        &refusal(&stranger, &creator.endpoint).await,
+        CloseCode::NotMember,
+    );
+    assert_eq!(creator.stats().guests_admitted, 0);
+
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    let (status, body) = join(&guest, "0000-0000", "eve").await.expect("an answer");
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "the join handler answered");
+    assert_eq!(error_code(&body), ErrorCode::NotFound);
+    let stats = creator.stats();
+    assert_eq!((stats.guests_admitted, stats.connections_admitted), (1, 0));
+    assert_eq!(stats.refused_not_member, 1);
+    assert_eq!(creator.joins(), 1);
+    creator.stop([stranger]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_reaches_nothing_but_the_join_endpoint() {
+    let stranger = endpoint().await;
+    let config = IrohApiConfig {
+        guest_requests: 16,
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    let me = creator.team.team().expect("team").expect("a team").me;
+    let ask = serde_json::to_value(peer_ask(me, AgentId::generate())).expect("JSON");
+    let action = serde_json::json!({"action": "cancel"});
+    let question = format!("/v1/questions/{}/action", QuestionId::generate());
+    let calls = [
+        (Method::GET, PATH_AGENTS, None),
+        (Method::POST, PATH_ASK, Some(&ask)),
+        (Method::GET, PATH_TEAM, None),
+        (Method::GET, PATH_EVENTS, None),
+        (Method::POST, question.as_str(), Some(&action)),
+        (Method::POST, PATH_REQUESTS, Some(&ask)),
+        (Method::GET, PATH_TEAM_JOIN, None),
+        (Method::DELETE, PATH_AGENTS, None),
+        (Method::GET, "/v1/no-such-endpoint", None),
+    ];
+
+    for (method, path, body) in calls {
+        let reply = within(path, request(&guest, method.clone(), path, body)).await;
+        let (status, reply) = reply.expect("an answer");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(error_code(&reply), ErrorCode::NotMember, "{method} {path}");
+    }
+    match within("WS /v1/events", websocket(&guest, PATH_EVENTS)).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected 403, got {other:?}"),
+    }
+
+    assert_eq!(creator.joins(), 0, "the join handler saw nothing");
+    assert_eq!(
+        *lock(&creator.asked.calls),
+        0,
+        "the ask handler saw nothing"
+    );
+    assert_eq!(creator.stats().streams_served, 0, "no member stream");
+    creator.stop([stranger]).await;
+}
+
+/// Each stranger has a key of its own, so only the limit for all callers
+/// together counts them.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_codes_count_against_the_limit_for_all_callers_and_then_a_right_code_is_rate_limited()
+{
+    let limit = JoinLimit {
+        per_caller: 100,
+        total: 2,
+        window: Duration::from_secs(600),
+    };
+    let creator = Creator::with_limit(IrohApiConfig::default(), limit).await;
+    let code = creator.invite();
+    let mut clients = Vec::new();
+    for login in ["eve", "mallory"] {
+        let stranger = endpoint().await;
+        let guest = creator.connect(&stranger).await;
+        let (status, body) = join(&guest, "0000-0000", login).await.expect("an answer");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), ErrorCode::NotFound);
+        clients.push(stranger);
+    }
+    let invitee = endpoint().await;
+    let guest = creator.connect(&invitee).await;
+
+    let (status, body) = join(&guest, &code, "minsu").await.expect("an answer");
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&body), ErrorCode::RateLimited);
+    clients.push(invitee);
+    creator.stop(clients).await;
+}
+
+/// Every guest slot is taken, none by a guest with a request in flight: the
+/// newcomer takes the oldest guest's slot, and the oldest is closed. A
+/// member's connection is no guest's to take.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomer_replaces_the_oldest_guest_with_no_request_in_flight() {
+    let (member, first, second, third) = (
+        endpoint().await,
+        endpoint().await,
+        endpoint().await,
+        endpoint().await,
+    );
+    let config = IrohApiConfig {
+        max_guests: 2,
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.add_member(&member, "minsu");
+    let to_member = creator.connect(&member).await;
+    assert_eq!(status(agents(&to_member).await), StatusCode::OK);
+    creator.invite();
+    // Each answered, so each holds its slot before the next arrives.
+    let oldest = creator.connect(&first).await;
+    assert_eq!(status(agents(&oldest).await), StatusCode::FORBIDDEN);
+    let newer = creator.connect(&second).await;
+    assert_eq!(status(agents(&newer).await), StatusCode::FORBIDDEN);
+
+    let newest = creator.connect(&third).await;
+
+    assert_eq!(status(agents(&newest).await), StatusCode::FORBIDDEN);
+    assert_closed_with(&closed_with(&oldest).await, CloseCode::TooManyGuests);
+    let still = status(agents(&newer).await);
+    assert_eq!(still, StatusCode::FORBIDDEN, "the newer guest stays");
+    let stats = creator.stats();
+    assert_eq!((stats.guests_admitted, stats.guests_replaced), (3, 1));
+    assert_eq!(stats.refused_guest_limit, 0);
+    assert_eq!(status(agents(&to_member).await), StatusCode::OK);
+    assert_eq!(creator.stats().connections_admitted, 1);
+    creator.stop([member, first, second, third]).await;
+}
+
+/// A guest whose join is being handled keeps its slot: with every slot held
+/// so, the newcomer is refused, and the join still gets its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomer_is_refused_while_every_guest_has_a_request_in_flight() {
+    let (member, invitee, stranger) = (endpoint().await, endpoint().await, endpoint().await);
+    let config = IrohApiConfig {
+        max_guests: 1,
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.add_member(&member, "minsu");
+    let to_member = creator.connect(&member).await;
+    let code = creator.invite();
+    creator.hold_joins();
+    let busy = creator.connect(&invitee).await;
+    let call = {
+        let busy = busy.clone();
+        tokio::spawn(async move { join(&busy, &code, "jiwoo").await })
+    };
+    creator.join_entered().await;
+
+    let close = refusal(&stranger, &creator.endpoint).await;
+
+    assert_closed_with(&close, CloseCode::TooManyGuests);
+    let stats = creator.stats();
+    assert_eq!((stats.refused_guest_limit, stats.guests_replaced), (1, 0));
+    assert_eq!(status(agents(&to_member).await), StatusCode::OK);
+    creator.release_joins();
+    let (status_code, _) = within("the held join", call)
+        .await
+        .expect("the call's task")
+        .expect("an answer");
+    assert_eq!(status_code, StatusCode::OK);
+    assert_closed_with(&closed_with(&busy).await, CloseCode::Joined);
+    creator.stop([member, invitee, stranger]).await;
+}
+
+/// A guest has `guest_first_request` to start a request. The one admitted
+/// later is closed later, so when it is closed the other's time has passed
+/// too, and the other, which started one, is still served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_starts_no_request_in_time_is_closed_and_one_that_did_stays() {
+    let (member, busy, idle) = (endpoint().await, endpoint().await, endpoint().await);
+    let config = IrohApiConfig {
+        guest_first_request: Duration::from_millis(300),
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.add_member(&member, "minsu");
+    let to_member = creator.connect(&member).await;
+    creator.invite();
+    let started = creator.connect(&busy).await;
+    assert_eq!(status(agents(&started).await), StatusCode::FORBIDDEN);
+    let doing_nothing = creator.connect(&idle).await;
+
+    assert_closed_with(&closed_with(&doing_nothing).await, CloseCode::GuestIdle);
+
+    let again = status(agents(&started).await);
+    assert_eq!(again, StatusCode::FORBIDDEN, "the guest that started stays");
+    let stats = creator.stats();
+    assert_eq!((stats.guests_idle, stats.guest_timeouts), (1, 0));
+    assert_eq!(status(agents(&to_member).await), StatusCode::OK);
+    creator.stop([member, busy, idle]).await;
+}
+
+/// With one guest slot, each way a guest ends gives the slot back: the next
+/// guest is admitted without replacing anyone. The server counts an ending
+/// after closing, so the test waits for the count before the next guest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_slot_is_free_again_after_every_way_a_guest_ends() {
+    let config = IrohApiConfig {
+        max_guests: 1,
+        guest_requests: 2,
+        guest_first_request: Duration::from_secs(1),
+        guest_timeout: Duration::from_secs(3),
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    let code = creator.invite();
+    let mut clients = Vec::new();
+    let mut ended = 0;
+
+    // Starting no request in time.
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    assert_closed_with(&closed_with(&guest).await, CloseCode::GuestIdle);
+    ended += 1;
+    creator.guests_ended(ended).await;
+    clients.push(client);
+
+    // Lasting `guest_timeout`.
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    assert_closed_with(&closed_with(&guest).await, CloseCode::GuestTimeout);
+    ended += 1;
+    creator.guests_ended(ended).await;
+    clients.push(client);
+
+    // Making its last request.
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    for _ in 0..2 {
+        assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    }
+    assert_closed_with(&closed_with(&guest).await, CloseCode::GuestRequestsUsed);
+    ended += 1;
+    creator.guests_ended(ended).await;
+    clients.push(client);
+
+    // Going away.
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    guest.close(VarInt::from_u32(0), b"bye");
+    ended += 1;
+    creator.guests_ended(ended).await;
+    clients.push(client);
+
+    // Joining.
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    let (status_code, _) = join(&guest, &code, "minsu").await.expect("an answer");
+    assert_eq!(status_code, StatusCode::OK);
+    assert_closed_with(&closed_with(&guest).await, CloseCode::Joined);
+    ended += 1;
+    creator.guests_ended(ended).await;
+    clients.push(client);
+
+    creator.invite();
+    let client = endpoint().await;
+    let guest = creator.connect(&client).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    let stats = creator.stats();
+    assert_eq!(stats.guests_admitted, 6);
+    assert_eq!((stats.guests_replaced, stats.refused_guest_limit), (0, 0));
+    clients.push(client);
+    creator.stop(clients).await;
+}
+
+/// Guests come only to a team this Mac created over iroh with the key it
+/// serves with: an open invitation on a team created with another key, or on
+/// the tailnet, lets no stranger in.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_team_created_over_iroh_with_this_key_takes_guests() {
+    for founded in [Founded::WithAnotherKey, Founded::OnTheTailnet] {
+        let stranger = endpoint().await;
+        let creator = Creator::with(Setup {
+            founded,
+            ..Setup::new(IrohApiConfig::default())
+        })
+        .await;
+        creator.invite();
+
+        let close = refusal(&stranger, &creator.endpoint).await;
+
+        assert_closed_with(&close, CloseCode::NotMember);
+        let stats = creator.stats();
+        assert_eq!((stats.guests_admitted, stats.refused_not_member), (0, 1));
+        assert_eq!(creator.joins(), 0);
+        creator.stop([stranger]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_join_handler_an_open_invitation_admits_no_guest() {
+    let stranger = endpoint().await;
+    let creator = Creator::with(Setup {
+        serves_joins: false,
+        ..Setup::new(IrohApiConfig::default())
+    })
+    .await;
+    creator.invite();
+
+    let close = refusal(&stranger, &creator.endpoint).await;
+
+    assert_closed_with(&close, CloseCode::NotMember);
+    assert_eq!(creator.stats().guests_admitted, 0);
+    creator.stop([stranger]).await;
+}
+
+/// A store that cannot be read is no answer: the stranger is told to try
+/// again, not that there is no invitation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_check_that_cannot_read_the_store_closes_as_unchecked() {
+    let stranger = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    creator.invite();
+
+    for read in [
+        "creator_key",
+        "team",
+        "invitation_by_code",
+        "member_by_tailscale",
+    ] {
+        creator.store.fail(Some(read));
+        let close = refusal(&stranger, &creator.endpoint).await;
+        assert_closed_with(&close, CloseCode::MembershipUnchecked);
+    }
+    let stats = creator.stats();
+    assert_eq!((stats.refused_unchecked, stats.refused_not_member), (4, 0));
+    assert_eq!(stats.guests_admitted, 0);
+
+    creator.store.fail(None);
+    let guest = creator.connect(&stranger).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    assert_eq!(creator.stats().guests_admitted, 1);
+    creator.stop([stranger]).await;
+}
+
+/// The server reads the invitation itself, not only whether the team names
+/// one: an expired one (by the system clock) or a used one lets no stranger
+/// in. A code replaced by a newer invitation is refused by the handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_used_and_replaced_invitations_admit_no_guest() {
+    let (stranger, other) = (endpoint().await, endpoint().await);
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    let invitation = |code: &str| {
+        creator
+            .collab
+            .invitation_by_code(code)
+            .expect("read")
+            .expect("an invitation")
+    };
+    let past = Timestamp::from(SystemTime::from(now()) - Duration::from_secs(1));
+
+    let first = creator.invite();
+    creator
+        .collab
+        .put_invitation(&Invitation {
+            expires_at: past,
+            ..invitation(&first)
+        })
+        .expect("put");
+    assert_closed_with(
+        &refusal(&stranger, &creator.endpoint).await,
+        CloseCode::NotMember,
+    );
+
+    let second = creator.invite();
+    let guest = creator.connect(&stranger).await;
+    let (status_code, body) = join(&guest, &first, "eve").await.expect("an answer");
+    assert_eq!(status_code, StatusCode::NOT_FOUND, "the replaced code");
+    assert_eq!(error_code(&body), ErrorCode::NotFound);
+
+    creator
+        .collab
+        .put_invitation(&Invitation {
+            used_by: Some(MemberId::generate()),
+            used_at: Some(now()),
+            ..invitation(&second)
+        })
+        .expect("put");
+    let record = creator.collab.team().expect("read").expect("a team");
+    assert_eq!(record.open_invitation.as_deref(), Some(second.as_str()));
+    assert_closed_with(
+        &refusal(&other, &creator.endpoint).await,
+        CloseCode::NotMember,
+    );
+    assert_eq!(creator.stats().guests_admitted, 1);
+    creator.stop([stranger, other]).await;
+}
+
+/// A removed member's key is a stranger's again: while an invitation is open
+/// it may come in as a guest, and the code it joined with is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_member_is_a_guest_while_an_invitation_is_open_and_its_old_code_is_refused() {
+    let minsu = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    let first = creator.invite();
+    let guest = creator.connect(&minsu).await;
+    let (status_code, body) = join(&guest, &first, "minsu").await.expect("an answer");
+    assert_eq!(status_code, StatusCode::OK);
+    let accepted: PeerJoinAccepted = serde_json::from_slice(&body).expect("accepted");
+    creator.roster_changed().await;
+    creator.team.remove(accepted.member_id).expect("remove");
+    creator.roster_changed().await;
+    creator.invite();
+
+    let guest = creator.connect(&minsu).await;
+    let (status_code, body) = join(&guest, &first, "minsu").await.expect("an answer");
+
+    assert_eq!(status_code, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), ErrorCode::NotFound);
+    let stats = creator.stats();
+    assert_eq!((stats.guests_admitted, stats.connections_admitted), (2, 0));
+    creator.stop([minsu]).await;
+}
+
+/// A guest's connection is served by the guest router for its whole life: a
+/// key that becomes a member another way meanwhile reaches nothing else on
+/// it, while a new connection from that key is a member's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_becomes_a_member_meanwhile_reaches_only_joining_on_that_connection() {
+    let stranger = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+
+    creator.add_member(&stranger, "jiwoo");
+
+    let (status_code, body) = agents(&guest).await.expect("an answer");
+    assert_eq!(status_code, StatusCode::FORBIDDEN, "still a guest's router");
+    assert_eq!(error_code(&body), ErrorCode::NotMember);
+    let member = creator.connect(&stranger).await;
+    assert_eq!(status(agents(&member).await), StatusCode::OK);
+    assert_eq!(creator.stats().connections_admitted, 1);
+    creator.stop([stranger]).await;
+}
+
+/// `guest_timeout` closes the guest while its join is in the handler. The
+/// join still finishes, as the blocking pool runs it in formationd, so the
+/// invitee's retry with the same link, from the same key, now comes as a
+/// member and gets the same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_cut_off_by_guest_timeout_still_finishes_and_the_retry_gets_the_same_answer() {
+    let invitee = endpoint().await;
+    let config = IrohApiConfig {
+        guest_timeout: Duration::from_millis(500),
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    let code = creator.invite();
+    creator.hold_joins();
+    let guest = creator.connect(&invitee).await;
+    let call = {
+        let guest = guest.clone();
+        let code = code.clone();
+        tokio::spawn(async move { join(&guest, &code, "minsu").await })
+    };
+    creator.join_entered().await;
+
+    assert_closed_with(&closed_with(&guest).await, CloseCode::GuestTimeout);
+    let cut_off = within("the cut-off join", call)
+        .await
+        .expect("the call's task");
+    assert!(cut_off.is_err(), "no answer: {cut_off:?}");
+    creator.release_joins();
+    creator.roster_changed().await;
+
+    let member = creator.connect(&invitee).await;
+    let (status_code, body) = join(&member, &code, "minsu").await.expect("an answer");
+
+    assert_eq!(status_code, StatusCode::OK);
+    let accepted: PeerJoinAccepted = serde_json::from_slice(&body).expect("accepted");
+    let recorded = creator
+        .collab
+        .member_by_tailscale(&whois_for(PeerKey(invitee.id())).login)
+        .expect("read")
+        .expect("the invitee is a member");
+    assert_eq!(accepted.member_id, recorded.id);
+    let stats = creator.stats();
+    assert_eq!((stats.guest_timeouts, stats.guests_joined), (1, 0));
+    assert_eq!(stats.connections_admitted, 1);
+    creator.stop([invitee]).await;
+}
+
+/// One request per guest stream: a second request sent on the same stream
+/// behind the first is never read, so the handler sees one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_pipelined_on_a_guest_stream_is_not_served() {
+    let stranger = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    let body = serde_json::to_vec(&PeerJoin {
+        code: "0000-0000".into(),
+        github_login: "eve".into(),
+        display_name: "eve".into(),
+    })
+    .expect("JSON");
+    let mut one = format!(
+        "POST {PATH_TEAM_JOIN} HTTP/1.1\r\nhost: formation\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    one.extend_from_slice(&body);
+    let (mut send, mut recv) = within("open", guest.open_bi()).await.expect("open");
+
+    within("write", send.write_all(&[one.as_slice(), &one].concat()))
+        .await
+        .expect("write");
+    send.finish().expect("finish");
+    let reply = within("the reply", recv.read_to_end(1 << 20))
+        .await
+        .expect("read");
+
+    let text = String::from_utf8_lossy(&reply);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{text}");
+    assert!(text.starts_with("HTTP/1.1 404"), "{text}");
+    assert_eq!(creator.joins(), 1);
+    creator.stop([stranger]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_guest_connection_from_one_key_is_refused() {
+    let stranger = endpoint().await;
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    creator.invite();
+    let first = creator.connect(&stranger).await;
+    assert_eq!(status(agents(&first).await), StatusCode::FORBIDDEN);
+
+    let close = refusal(&stranger, &creator.endpoint).await;
+
+    assert_closed_with(&close, CloseCode::TooManyConnectionsForKey);
+    assert_eq!(creator.stats().refused_guest_limit, 1);
+    let again = status(agents(&first).await);
+    assert_eq!(again, StatusCode::FORBIDDEN, "the first stays");
+    creator.stop([stranger]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_after_guest_requests_is_not_served() {
+    let stranger = endpoint().await;
+    let config = IrohApiConfig {
+        guest_requests: 2,
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    for _ in 0..2 {
+        assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+    }
+
+    assert_closed_with(&closed_with(&guest).await, CloseCode::GuestRequestsUsed);
+    assert!(
+        agents(&guest).await.is_err(),
+        "the third request is not served"
+    );
+    assert_eq!(creator.joins(), 0);
+    creator.stop([stranger]).await;
+}
+
+/// Only a lower bound on the time is asserted, so a slow run cannot fail it;
+/// `guest_first_request` is set far above `guest_timeout`, so neither guest
+/// can be closed as idle first, however slow the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_is_closed_after_guest_timeout_whatever_it_is_doing() {
+    let (member, idle, stalled) = (endpoint().await, endpoint().await, endpoint().await);
+    let timeout = Duration::from_millis(400);
+    let config = IrohApiConfig {
+        guest_timeout: timeout,
+        guest_first_request: Duration::from_secs(600),
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.add_member(&member, "minsu");
+    let to_member = creator.connect(&member).await;
+    creator.invite();
+    let started = Instant::now();
+    let doing_nothing = creator.connect(&idle).await;
+    let stalling = creator.connect(&stalled).await;
+    // The start of a request head, never finished.
+    let (mut send, _recv) = within("open", stalling.open_bi()).await.expect("open");
+    within("write", send.write_all(b"POST /v1/team/join HTTP/1.1\r\n"))
+        .await
+        .expect("write");
+
+    for connection in [&doing_nothing, &stalling] {
+        assert_closed_with(&closed_with(connection).await, CloseCode::GuestTimeout);
+    }
+
+    assert!(started.elapsed() >= timeout);
+    assert_eq!(creator.stats().guest_timeouts, 2);
+    let after = status(agents(&to_member).await);
+    assert_eq!(after, StatusCode::OK, "a member stays");
+    creator.stop([member, idle, stalled]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_takes_no_guest_slot_and_a_guest_takes_no_member_slot() {
+    let (member, stranger) = (endpoint().await, endpoint().await);
+    let config = IrohApiConfig {
+        max_connections: 1,
+        max_guests: 1,
+        ..IrohApiConfig::default()
+    };
+    let creator = Creator::start(config).await;
+    creator.add_member(&member, "minsu");
+    creator.invite();
+    let guest = creator.connect(&stranger).await;
+    assert_eq!(status(agents(&guest).await), StatusCode::FORBIDDEN);
+
+    let to_member = creator.connect(&member).await;
+
+    assert_eq!(status(agents(&to_member).await), StatusCode::OK);
+    let still = status(agents(&guest).await);
+    assert_eq!(still, StatusCode::FORBIDDEN, "both stay");
+    let stats = creator.stats();
+    assert_eq!((stats.guests_admitted, stats.connections_admitted), (1, 1));
+    assert_eq!(
+        (stats.refused_over_limit, stats.refused_guest_limit),
+        (0, 0)
+    );
+    creator.stop([member, stranger]).await;
+}
+
+/// The join's reply comes back, then the guest connection closes; the same
+/// key connects again as a member, which is how a retry of the join gets the
+/// same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_joins_comes_back_as_a_member_and_its_retry_gets_the_same_answer() {
+    let (invitee, impostor) = (endpoint().await, endpoint().await);
+    let creator = Creator::start(IrohApiConfig::default()).await;
+    let code = creator.invite();
+    let guest = creator.connect(&invitee).await;
+
+    let (status_code, body) = join(&guest, &code, "minsu").await.expect("an answer");
+
+    assert_eq!(status_code, StatusCode::OK);
+    let accepted: PeerJoinAccepted = serde_json::from_slice(&body).expect("accepted");
+    assert_closed_with(&closed_with(&guest).await, CloseCode::Joined);
+    assert_eq!(creator.stats().guests_joined, 1);
+    let minsu = creator.collab.member(accepted.member_id).expect("read");
+    let identity = whois_for(PeerKey(invitee.id()));
+    assert_eq!(
+        minsu.map(|m| (m.tailscale_login, m.tailscale_node)),
+        Some((identity.login, identity.node))
+    );
+
+    let member = creator.connect(&invitee).await;
+    let (status_code, body) = join(&member, &code, "minsu").await.expect("an answer");
+    assert_eq!(status_code, StatusCode::OK);
+    let again: PeerJoinAccepted = serde_json::from_slice(&body).expect("accepted");
+    assert_eq!(again.member_id, accepted.member_id);
+    assert_eq!(status(agents(&member).await), StatusCode::OK);
+    assert_eq!(creator.stats().connections_admitted, 1);
+
+    // Another key with the same GitHub login is a conflict, as on TCP.
+    let code = creator.invite();
+    let guest = creator.connect(&impostor).await;
+    let (status_code, body) = join(&guest, &code, "minsu").await.expect("an answer");
+    assert_eq!(status_code, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), ErrorCode::Conflict);
+    creator.stop([invitee, impostor]).await;
 }

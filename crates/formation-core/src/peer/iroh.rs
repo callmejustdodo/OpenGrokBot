@@ -59,6 +59,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use futures_util::StreamExt;
 use hyper_util::rt::TokioIo;
 use iroh::endpoint::{Builder, Connection, IdleTimeout, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
@@ -176,6 +177,17 @@ pub enum CloseCode {
     /// failed, say), at admission or on a recheck. Not a refusal: the key may
     /// try again.
     MembershipUnchecked,
+    /// A key that is not a member, while an invitation is open: the server
+    /// already holds its most guest connections (TASK-047).
+    TooManyGuests,
+    /// A guest connection lasted its most time.
+    GuestTimeout,
+    /// A guest connection made its most requests.
+    GuestRequestsUsed,
+    /// The guest joined the team; it connects again as a member.
+    Joined,
+    /// A guest connection started no request in its first moments.
+    GuestIdle,
 }
 
 impl CloseCode {
@@ -187,6 +199,11 @@ impl CloseCode {
             Self::TooManyConnectionsForKey => 4,
             Self::UnexpectedProtocol => 5,
             Self::MembershipUnchecked => 6,
+            Self::TooManyGuests => 7,
+            Self::GuestTimeout => 8,
+            Self::GuestRequestsUsed => 9,
+            Self::Joined => 10,
+            Self::GuestIdle => 11,
         }
     }
 
@@ -198,6 +215,11 @@ impl CloseCode {
             Self::TooManyConnectionsForKey => "max_connections_per_key",
             Self::UnexpectedProtocol => "unexpected_alpn",
             Self::MembershipUnchecked => "membership_unchecked",
+            Self::TooManyGuests => "max_guests",
+            Self::GuestTimeout => "guest_timeout",
+            Self::GuestRequestsUsed => "guest_requests",
+            Self::Joined => "joined",
+            Self::GuestIdle => "guest_idle",
         }
     }
 
@@ -212,6 +234,8 @@ pub(crate) struct ExchangeFailed {
     /// The stream opened, so some of the request may have reached the server.
     /// When it did not, nothing was sent and the call can be sent again.
     pub(crate) opened: bool,
+    /// The reply's body was larger than the limit; nothing more was read.
+    pub(crate) too_large: bool,
     pub(crate) error: io::Error,
 }
 
@@ -219,6 +243,7 @@ impl ExchangeFailed {
     fn after_opening(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
             opened: true,
+            too_large: false,
             error: io::Error::other(error),
         }
     }
@@ -226,16 +251,19 @@ impl ExchangeFailed {
 
 /// One HTTP/1.1 exchange on a fresh bidirectional stream of `connection`:
 /// `method path`, with `body` sent as JSON when given. Returns the status and
-/// the whole body, read with no size limit (as reqwest reads one on TCP). A
-/// whole reply stands even if the stream fails after it.
+/// the whole body, of at most `limit` bytes (`usize::MAX` reads any body, as
+/// reqwest reads one on TCP). A whole reply stands even if the stream fails
+/// after it.
 pub(crate) async fn exchange(
     connection: &Connection,
     method: Method,
     path: &str,
     body: Option<Bytes>,
+    limit: usize,
 ) -> Result<(StatusCode, Bytes), ExchangeFailed> {
     let (send, recv) = connection.open_bi().await.map_err(|error| ExchangeFailed {
         opened: false,
+        too_large: false,
         error: io::Error::other(error),
     })?;
     let io = TokioIo::new(tokio::io::join(recv, send));
@@ -260,10 +288,23 @@ pub(crate) async fn exchange(
             .await
             .map_err(ExchangeFailed::after_opening)?;
         let status = response.status();
-        let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX)
-            .await
-            .map_err(ExchangeFailed::after_opening)?;
-        Ok((status, body))
+        let mut chunks = Body::new(response.into_body()).into_data_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(ExchangeFailed::after_opening)?;
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(ExchangeFailed {
+                    opened: true,
+                    too_large: true,
+                    error: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the reply is larger than {limit} bytes"),
+                    ),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, Bytes::from(body)))
     };
     let (reply, _finished) = tokio::join!(reply, http);
     reply
@@ -432,6 +473,34 @@ mod tests {
             .collect();
         assert_eq!(whois.login, format!("iroh:{hex}"));
         assert_eq!(whois.node, whois.login);
+    }
+
+    #[test]
+    fn the_team_module_names_the_same_identity_prefix() {
+        assert_eq!(crate::team::link::IROH_IDENTITY_PREFIX, IDENTITY_PREFIX);
+    }
+
+    #[test]
+    fn close_codes_and_reasons_are_distinct() {
+        let all = [
+            CloseCode::Shutdown,
+            CloseCode::NotMember,
+            CloseCode::TooManyConnections,
+            CloseCode::TooManyConnectionsForKey,
+            CloseCode::UnexpectedProtocol,
+            CloseCode::MembershipUnchecked,
+            CloseCode::TooManyGuests,
+            CloseCode::GuestTimeout,
+            CloseCode::GuestRequestsUsed,
+            CloseCode::Joined,
+            CloseCode::GuestIdle,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.code(), i as u32 + 1, "{a:?} keeps its wire value");
+            for b in &all[i + 1..] {
+                assert_ne!(a.reason(), b.reason());
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use formation_proto::peer::{
     PeerRequestCreate, PresenceEvent, SharedAgentView,
 };
 use formation_proto::request::{RequestStatus, WorkRequest};
-use formation_proto::team::{Member, MemberRole, WhoIs};
+use formation_proto::team::{Member, MemberRole, TeamId, WhoIs};
 
 use crate::ports::{Peers, Result};
 
@@ -121,6 +121,8 @@ struct PeersState {
     invitations: Vec<Invite>,
     outbox: Vec<OutboxItem>,
     calls: Vec<PeersCall>,
+    /// The team join replies name.
+    join_team: Option<TeamId>,
 }
 
 struct Teammate {
@@ -279,6 +281,12 @@ impl FakePeers {
             joiner,
             used: false,
         });
+    }
+
+    /// Names `team` in every join reply from now on; replies name none
+    /// otherwise, as a creator's Mac from before team IDs did.
+    pub fn reply_for_team(&self, team: TeamId) {
+        lock(&self.state).join_team = Some(team);
     }
 
     /// The owner's agent answers the question.
@@ -666,7 +674,7 @@ impl Peers for FakePeers {
         Ok(PeerJoinAccepted {
             member_id: member.id,
             members,
-            team_id: None,
+            team_id: state.join_team,
             version,
         })
     }
