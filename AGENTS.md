@@ -23,8 +23,7 @@ gh pr view <N> --json body,closingIssuesReferences | node scripts/check-issue-li
 cargo test --workspace                  # Rust unit and integration tests, including the app's Rust side
 cargo fmt --all -- --check              # Rust formatting; run `cargo fmt --all` to fix
 cargo clippy --workspace -- -D warnings # Rust lint
-cargo test -p formation-core --features iroh peer::iroh      # the iroh transport and its spike (TASK-045, TASK-046); off by default, so the commands above skip them. Keep the filters: other peer tests fail with this feature on
-cargo test -p formation-core --features iroh peer::api::iroh # the peer server over iroh (TASK-046)
+cargo test -p formation-core --features iroh # the iroh transport (TASK-045, TASK-046, TASK-052): off by default, so the commands above skip it. Runs the peer tests on both transports
 cargo clippy -p formation-core --features iroh --all-targets -- -D warnings # lint for the same code
 pnpm -C apps/desktop lint               # ESLint
 pnpm -C apps/desktop typecheck          # TypeScript

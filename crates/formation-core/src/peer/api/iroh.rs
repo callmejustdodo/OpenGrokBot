@@ -17,11 +17,11 @@
 //! | At most `max_handshakes` handshakes and admissions in progress | each incoming connection, before spawning | a QUIC refusal |
 //! | Handshake done within `handshake_timeout` | each incoming connection | the attempt dropped |
 //! | ALPN `formation-peer/1` | TLS, when the endpoint comes from [`endpoint_builder`](crate::peer::iroh::endpoint_builder); then here | a failed handshake, else [`CloseCode::UnexpectedProtocol`] |
-//! | The key is a member and not this Mac's own | once, before any stream: an in-memory set of the roster's identities, then the policy | [`CloseCode::NotMember`] |
+//! | The key is a member and not this Mac's own | once, before any stream: an in-memory set of the roster's identities, then the policy | [`CloseCode::NotMember`]; [`CloseCode::MembershipUnchecked`] when the check itself failed |
 //! | At most `max_connections` in all, `max_connections_per_key` per key | once, after membership | [`CloseCode::TooManyConnections`], [`CloseCode::TooManyConnectionsForKey`] |
 //! | No unidirectional streams | each admitted connection | none can be opened |
 //! | At most `max_streams_per_connection` streams served at once | each connection | the next stream waits, unaccepted, until one ends |
-//! | Still a member | before each stream, and on every roster change or recheck | [`CloseCode::NotMember`] |
+//! | Still a member | before each stream, and on every roster change or recheck | [`CloseCode::NotMember`]; [`CloseCode::MembershipUnchecked`] when the check itself failed |
 //! | Request head within `header_read_timeout` | each stream | the stream ends without an answer |
 //! | Call answered within `request_timeout` | each call | `408`, and the stream ends |
 //! | Member and policy checks of each call | the routes, as on TCP | `403` with the contract's error body |
@@ -33,7 +33,12 @@
 //! pairs, so a stranger's completed handshake costs no store read. It is
 //! rebuilt when the hub reports a roster event or a recheck; a member added
 //! without one is refused until the next. The policy stays the authority: a
-//! key in the set is still authenticated.
+//! key in the set is still authenticated. The set refuses a key on its own
+//! only while it is current: when the roster could not be read, or the hub
+//! has reported a change the set has not been rebuilt for yet, the policy
+//! decides. A policy that fails, rather than answering `not_member`, gets the
+//! key [`CloseCode::MembershipUnchecked`], which tells the caller to try
+//! again rather than that it is out of the team.
 //!
 //! An events socket stops counting toward `max_streams_per_connection` once it
 //! is upgraded (axum runs it in its own task); it still counts toward the QUIC
@@ -51,8 +56,9 @@
 //! Still open:
 //!
 //! - Joining a team over iroh (TASK-047).
-//! - The client side; whose relays and address lookup production uses; where
-//!   the limits should come from (settings, or the team).
+//! - Whose relays and address lookup production uses; where the limits should
+//!   come from (settings, or the team). The client side is
+//!   `peer/client/iroh.rs` (TASK-052), which keeps its own list.
 //! - Capping events sockets per member, and the WebSocket message size: both
 //!   live in code shared with the TCP server, whose behaviour this step does
 //!   not change.
@@ -197,12 +203,16 @@ pub struct IrohApiStats {
     pub handshake_failures: u64,
     /// Refused before any stream: not a member, or this Mac's own member.
     pub refused_not_member: u64,
+    /// Refused before any stream: the membership check itself failed.
+    pub refused_unchecked: u64,
     /// Refused before any stream: over `max_connections` or
     /// `max_connections_per_key`.
     pub refused_over_limit: u64,
     pub connections_admitted: u64,
     /// Admitted connections closed because the caller stopped being a member.
     pub closed_not_member: u64,
+    /// Admitted connections closed because checking the caller again failed.
+    pub closed_unchecked: u64,
     /// Streams handed to the HTTP server.
     pub streams_served: u64,
     /// Streams ended because no request head came within
@@ -263,8 +273,8 @@ impl IrohPeerApi {
             stop: stopped,
         });
         // Subscribe before reading the roster, so no change is missed.
-        let membership = hub.membership_changes();
-        server.refresh_members();
+        let mut membership = hub.membership_changes();
+        server.refresh_members(*membership.borrow_and_update());
         let endpoint_id = endpoint.id();
         let task = tokio::spawn(accept_connections(endpoint, server.clone(), membership));
         Ok(Self {
@@ -346,11 +356,28 @@ struct Server {
     config: IrohApiConfig,
     counters: Counters,
     handshakes: Arc<Semaphore>,
-    /// The roster's (`tailscale_login`, `tailscale_node`) pairs; `None` when
-    /// the roster could not be read, and then every key goes to the policy.
-    members: Mutex<Option<HashSet<(String, String)>>>,
+    /// The roster's pairs; `None` when the roster could not be read, and then
+    /// every key goes to the policy.
+    members: Mutex<Option<RosterSet>>,
     admissions: Mutex<Admissions>,
     stop: watch::Receiver<bool>,
+}
+
+/// The roster's (`tailscale_login`, `tailscale_node`) pairs, as read when the
+/// hub's membership version was `version`.
+struct RosterSet {
+    version: u64,
+    pairs: HashSet<(String, String)>,
+}
+
+/// What checking a caller's membership found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Member,
+    /// Not a member, or this Mac's own member.
+    NotMember,
+    /// The check itself failed (a store error, say): no answer either way.
+    Unchecked,
 }
 
 #[derive(Default)]
@@ -367,27 +394,46 @@ struct Admission {
 }
 
 impl Server {
-    fn refresh_members(&self) {
-        let members = self.state.team.members().ok().map(|members| {
-            members
+    /// Reads the roster into the in-memory set, as of membership `version`.
+    fn refresh_members(&self, version: u64) {
+        let members = self.state.team.members().ok().map(|members| RosterSet {
+            version,
+            pairs: members
                 .into_iter()
                 .map(|member| (member.tailscale_login, member.tailscale_node))
-                .collect()
+                .collect(),
         });
         *lock(&self.members) = members;
     }
 
-    /// Whether `whois` may be a member: in the in-memory set, or the set
-    /// could not be built.
-    fn may_be_member(&self, whois: &WhoIs) -> bool {
+    /// Whether the in-memory set rules `whois` out on its own: only a set
+    /// read at the current membership `version` can, since one that could not
+    /// be read, or that a change has made stale, may lack a new member.
+    fn ruled_out(&self, whois: &WhoIs, version: u64) -> bool {
         match &*lock(&self.members) {
-            Some(members) => members.contains(&(whois.login.clone(), whois.node.clone())),
-            None => true,
+            Some(set) if set.version == version => !set
+                .pairs
+                .contains(&(whois.login.clone(), whois.node.clone())),
+            _ => false,
         }
     }
 
-    async fn is_member(&self, whois: &WhoIs) -> bool {
-        self.may_be_member(whois) && self.state.authenticate(whois).await.is_ok()
+    /// Admission: the in-memory set, then the policy.
+    async fn admit_whois(&self, whois: &WhoIs, version: u64) -> Verdict {
+        if self.ruled_out(whois, version) {
+            return Verdict::NotMember;
+        }
+        self.check(whois).await
+    }
+
+    /// What the policy says about `whois`. Only its `not_member` refuses; any
+    /// other error means it could not tell.
+    async fn check(&self, whois: &WhoIs) -> Verdict {
+        match self.state.authenticate(whois).await {
+            Ok(_) => Verdict::Member,
+            Err(error) if error.code == ErrorCode::NotMember => Verdict::NotMember,
+            Err(_) => Verdict::Unchecked,
+        }
     }
 
     /// Answers an incoming connection at once: a stateless retry to an
@@ -459,9 +505,11 @@ struct Counters {
     refused_handshake_limit: AtomicU64,
     handshake_failures: AtomicU64,
     refused_not_member: AtomicU64,
+    refused_unchecked: AtomicU64,
     refused_over_limit: AtomicU64,
     connections_admitted: AtomicU64,
     closed_not_member: AtomicU64,
+    closed_unchecked: AtomicU64,
     streams_served: AtomicU64,
     header_timeouts: AtomicU64,
     request_timeouts: AtomicU64,
@@ -475,9 +523,11 @@ impl Counters {
             refused_handshake_limit: read(&self.refused_handshake_limit),
             handshake_failures: read(&self.handshake_failures),
             refused_not_member: read(&self.refused_not_member),
+            refused_unchecked: read(&self.refused_unchecked),
             refused_over_limit: read(&self.refused_over_limit),
             connections_admitted: read(&self.connections_admitted),
             closed_not_member: read(&self.closed_not_member),
+            closed_unchecked: read(&self.closed_unchecked),
             streams_served: read(&self.streams_served),
             header_timeouts: read(&self.header_timeouts),
             request_timeouts: read(&self.request_timeouts),
@@ -512,7 +562,7 @@ async fn accept_connections(
                 }
             }
             changed = membership.changed(), if hub_open => match changed {
-                Ok(()) => server.refresh_members(),
+                Ok(()) => server.refresh_members(*membership.borrow_and_update()),
                 Err(_) => hub_open = false,
             },
             _ = stopped(&mut stop) => break,
@@ -569,17 +619,26 @@ async fn serve_connection(
         return;
     }
     let whois = whois_for(PeerKey(connection.remote_id()));
-    let member = tokio::select! {
-        member = server.is_member(&whois) => member,
+    let version = *membership.borrow();
+    let verdict = tokio::select! {
+        verdict = server.admit_whois(&whois, version) => verdict,
         _ = stopped(&mut stop) => {
             CloseCode::Shutdown.close(&connection);
             return;
         }
     };
-    if !member {
-        count(&counters.refused_not_member);
-        CloseCode::NotMember.close(&connection);
-        return;
+    match verdict {
+        Verdict::Member => {}
+        Verdict::NotMember => {
+            count(&counters.refused_not_member);
+            CloseCode::NotMember.close(&connection);
+            return;
+        }
+        Verdict::Unchecked => {
+            count(&counters.refused_unchecked);
+            CloseCode::MembershipUnchecked.close(&connection);
+            return;
+        }
     }
     let admission = match server.admit(&connection) {
         Ok(admission) => admission,
@@ -623,16 +682,16 @@ async fn serve_streams(
             changed = membership.changed(), if hub_open => {
                 if changed.is_err() {
                     hub_open = false;
-                } else if server.state.authenticate(caller.whois()).await.is_err() {
-                    break Ending::NotMember;
+                } else if let Some(ending) = Ending::unless_member(server.check(caller.whois()).await) {
+                    break ending;
                 }
             }
             next = next_stream(&slots, connection) => {
                 let Some((slot, send, recv)) = next else {
                     break Ending::Gone;
                 };
-                if server.state.authenticate(caller.whois()).await.is_err() {
-                    break Ending::NotMember;
+                if let Some(ending) = Ending::unless_member(server.check(caller.whois()).await) {
+                    break ending;
                 }
                 count(&server.counters.streams_served);
                 let stream = tokio::io::join(recv, send);
@@ -657,6 +716,11 @@ async fn serve_streams(
             CloseCode::NotMember.close(connection);
             streams.shutdown().await;
         }
+        Ending::Unchecked => {
+            count(&server.counters.closed_unchecked);
+            CloseCode::MembershipUnchecked.close(connection);
+            streams.shutdown().await;
+        }
         Ending::Gone => streams.shutdown().await,
     }
 }
@@ -664,7 +728,20 @@ async fn serve_streams(
 enum Ending {
     Shutdown,
     NotMember,
+    /// Checking the caller again failed.
+    Unchecked,
     Gone,
+}
+
+impl Ending {
+    /// How a connection whose caller was checked again ends, if it does.
+    fn unless_member(verdict: Verdict) -> Option<Self> {
+        match verdict {
+            Verdict::Member => None,
+            Verdict::NotMember => Some(Self::NotMember),
+            Verdict::Unchecked => Some(Self::Unchecked),
+        }
+    }
 }
 
 /// A free slot, then the next stream. Dropping it midway loses neither.

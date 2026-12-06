@@ -67,9 +67,12 @@
 //! proved; its module documentation records what it established. TASK-046
 //! serves the real routes that way: `iroh` holds what both sides need (ALPN,
 //! the caller's key and its identity, close codes, endpoint settings, the key
-//! file), and `api::IrohPeerApi` is the server. formationd does not run it yet,
-//! and all of it is built only with the `iroh` feature, because iroh in the
-//! build changes how every `reqwest::Client` here must be set up.
+//! file), and `api::IrohPeerApi` is the server. TASK-052 adds the client:
+//! `client::PeerClient::new_iroh` reaches each teammate by the key in their
+//! roster entry, over one connection per teammate, with the outbox, presence
+//! and events as over the tailnet. formationd runs neither yet, and all of it
+//! is built only with the `iroh` feature, because iroh in the build changes how
+//! every `reqwest::Client` here must be set up (`iroh::install_crypto_provider`).
 
 pub mod api;
 pub mod client;

@@ -1,8 +1,9 @@
 //! What the peer protocol over iroh needs on both sides (TASK-046): the ALPN,
 //! the caller's key and the identity the policy sees for it, the close codes,
 //! the endpoint's settings, and this Mac's key file. The server is
-//! [`api::IrohPeerApi`](super::api::IrohPeerApi); the client side is still to
-//! come. Built only with the `iroh` feature.
+//! [`api::IrohPeerApi`](super::api::IrohPeerApi); the client is
+//! [`PeerClient::new_iroh`](super::client::PeerClient::new_iroh) (TASK-052).
+//! Built only with the `iroh` feature.
 //!
 //! The first step keeps routes, policy and schema unchanged: a caller's key
 //! stands where the Tailscale identity stood. [`whois_for`] puts
@@ -10,7 +11,16 @@
 //! [`WhoIs::node`], so a member is matched by that text in `tailscale_login`
 //! and `tailscale_node`. The `iroh:` prefix keeps it from ever equalling a
 //! Tailscale login or node, whatever a policy compares; settle it before
-//! anything stores it.
+//! anything stores it. The client reads a teammate's key back from their
+//! entry with [`PeerKey::from_identity`], which takes only the text
+//! [`whois_for`] writes, and only when both fields hold the same identity.
+//!
+//! Each request is one HTTP/1.1 exchange on a fresh bidirectional stream;
+//! `exchange` sends one, for the client and the spike's test helper alike.
+//!
+//! With iroh in the build every `reqwest::Client` needs a process-wide rustls
+//! crypto provider (see the spike's notes). `install_crypto_provider`
+//! installs ring's, once, before the tailnet client or a test builds one.
 //!
 //! | Setting | Value | Where |
 //! | --- | --- | --- |
@@ -29,22 +39,27 @@
 //! answering every incoming connection at once (see
 //! [`api::IrohPeerApi`](super::api::IrohPeerApi)).
 //!
-//! Left open: the client side; whose relays and address lookup production
-//! uses (with [`Discovery::PublicRelays`] the endpoint publishes its home relay
-//! URL under its key to n0's pkarr server, see the spike's notes); the key
-//! file's creation race (two processes creating it at once: the second fails
-//! instead of loading the first's key) and a crash during the write, which
-//! leaves a short file that loading refuses; where the key lives (a file
-//! today, perhaps the Keychain).
+//! Left open: whose relays and address lookup production uses (with
+//! [`Discovery::PublicRelays`] the endpoint publishes its home relay URL under
+//! its key to n0's pkarr server, see the spike's notes); the key file's
+//! creation race (two processes creating it at once: the second fails instead
+//! of loading the first's key) and a crash during the write, which leaves a
+//! short file that loading refuses; where the key lives (a file today, perhaps
+//! the Keychain); whether the crypto provider stays ring's once iroh is a
+//! normal dependency (TASK-048).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::{Body, Bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use hyper_util::rt::TokioIo;
 use iroh::endpoint::{Builder, Connection, IdleTimeout, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
 
@@ -70,6 +85,10 @@ const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 /// What [`whois_for`] puts before the key.
 pub const IDENTITY_PREFIX: &str = "iroh:";
 
+/// Sent as `Host`. Over iroh the QUIC handshake has already named the server,
+/// so the value carries no meaning.
+pub(crate) const AUTHORITY: &str = "formation-peer";
+
 /// An endpoint's public key. For an accepted connection it is the remote
 /// endpoint's key, proven by the QUIC handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +100,41 @@ impl fmt::Display for PeerKey {
     }
 }
 
+impl PeerKey {
+    /// The key in an identity [`whois_for`] wrote: [`IDENTITY_PREFIX`], then
+    /// the key's 32 bytes as 64 lowercase hex digits. Anything else, a
+    /// Tailscale identity, uppercase hex, or bytes that are no ed25519 point,
+    /// is `None`.
+    ///
+    /// A non-canonical encoding of a point is accepted, as ed25519-dalek
+    /// accepts it, and kept as written. That is harmless: dialing it reaches
+    /// nobody, since iroh's TLS compares the certificate's key with the dialed
+    /// key byte for byte (`verify_server_cert` in iroh 1.4.1's
+    /// `src/tls/verifier.rs`), and a real endpoint's key is canonical.
+    pub fn from_identity(identity: &str) -> Option<Self> {
+        let hex = identity.strip_prefix(IDENTITY_PREFIX)?.as_bytes();
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        let (pairs, _) = hex.as_chunks::<2>();
+        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+            *byte = (hex_digit(*high)? << 4) | hex_digit(*low)?;
+        }
+        EndpointId::from_bytes(&bytes).ok().map(Self)
+    }
+}
+
+/// A lowercase hex digit's value; uppercase is refused, since the identity is
+/// compared as text.
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
 /// The identity the policy sees for `key`: `iroh:<key in lowercase hex>` as
 /// both login and node.
 pub fn whois_for(key: PeerKey) -> WhoIs {
@@ -89,6 +143,18 @@ pub fn whois_for(key: PeerKey) -> WhoIs {
         login: text.clone(),
         node: text,
     }
+}
+
+/// Installs rustls' ring provider as the process's default crypto provider,
+/// once; a provider installed before is kept. With iroh in the build,
+/// reqwest's `rustls-no-provider` feature is on, and building a
+/// `reqwest::Client` panics while no default is installed: call this first.
+pub(crate) fn install_crypto_provider() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // An error means a provider is already installed, which serves as well.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 /// Why a peer server closed a connection: a QUIC application close code and a
@@ -106,6 +172,10 @@ pub enum CloseCode {
     TooManyConnectionsForKey,
     /// The connection negotiated another ALPN.
     UnexpectedProtocol,
+    /// The server could not tell whether the key is a member (its store
+    /// failed, say), at admission or on a recheck. Not a refusal: the key may
+    /// try again.
+    MembershipUnchecked,
 }
 
 impl CloseCode {
@@ -116,6 +186,7 @@ impl CloseCode {
             Self::TooManyConnections => 3,
             Self::TooManyConnectionsForKey => 4,
             Self::UnexpectedProtocol => 5,
+            Self::MembershipUnchecked => 6,
         }
     }
 
@@ -126,12 +197,76 @@ impl CloseCode {
             Self::TooManyConnections => "max_connections",
             Self::TooManyConnectionsForKey => "max_connections_per_key",
             Self::UnexpectedProtocol => "unexpected_alpn",
+            Self::MembershipUnchecked => "membership_unchecked",
         }
     }
 
     pub fn close(self, connection: &Connection) {
         connection.close(VarInt::from_u32(self.code()), self.reason().as_bytes());
     }
+}
+
+/// Why one [`exchange`] failed.
+#[derive(Debug)]
+pub(crate) struct ExchangeFailed {
+    /// The stream opened, so some of the request may have reached the server.
+    /// When it did not, nothing was sent and the call can be sent again.
+    pub(crate) opened: bool,
+    pub(crate) error: io::Error,
+}
+
+impl ExchangeFailed {
+    fn after_opening(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self {
+            opened: true,
+            error: io::Error::other(error),
+        }
+    }
+}
+
+/// One HTTP/1.1 exchange on a fresh bidirectional stream of `connection`:
+/// `method path`, with `body` sent as JSON when given. Returns the status and
+/// the whole body, read with no size limit (as reqwest reads one on TCP). A
+/// whole reply stands even if the stream fails after it.
+pub(crate) async fn exchange(
+    connection: &Connection,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+) -> Result<(StatusCode, Bytes), ExchangeFailed> {
+    let (send, recv) = connection.open_bi().await.map_err(|error| ExchangeFailed {
+        opened: false,
+        error: io::Error::other(error),
+    })?;
+    let io = TokioIo::new(tokio::io::join(recv, send));
+    let (mut sender, http) = hyper::client::conn::http1::handshake::<_, Body>(io)
+        .await
+        .map_err(ExchangeFailed::after_opening)?;
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, AUTHORITY);
+    let request = match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body)),
+        None => request.body(Body::empty()),
+    }
+    .map_err(ExchangeFailed::after_opening)?;
+    // `sender` moves in, so hyper finishes the stream once the body is read.
+    let reply = async move {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(ExchangeFailed::after_opening)?;
+        let status = response.status();
+        let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX)
+            .await
+            .map_err(ExchangeFailed::after_opening)?;
+        Ok((status, body))
+    };
+    let (reply, _finished) = tokio::join!(reply, http);
+    reply
 }
 
 /// How an endpoint finds and is found by others.
@@ -297,6 +432,64 @@ mod tests {
             .collect();
         assert_eq!(whois.login, format!("iroh:{hex}"));
         assert_eq!(whois.node, whois.login);
+    }
+
+    #[test]
+    fn an_identity_gives_back_its_key() {
+        for _ in 0..8 {
+            let key = PeerKey(SecretKey::generate().public());
+            assert_eq!(PeerKey::from_identity(&whois_for(key).node), Some(key));
+        }
+    }
+
+    #[test]
+    fn an_identity_with_another_prefix_is_no_key() {
+        let key = PeerKey(SecretKey::generate().public());
+        for identity in [
+            key.to_string(),
+            format!("IROH:{key}"),
+            format!("tailscale:{key}"),
+            format!(" iroh:{key}"),
+            "nminsu".to_owned(),
+            "minsu@github".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(PeerKey::from_identity(&identity), None, "{identity}");
+        }
+    }
+
+    #[test]
+    fn an_identity_with_bad_hex_is_no_key() {
+        let identity = whois_for(PeerKey(SecretKey::generate().public())).node;
+        let short = &identity[..identity.len() - 2];
+        let long = format!("{identity}00");
+        let not_hex = format!("{}g", &identity[..identity.len() - 1]);
+        let spaced = format!("{identity} ");
+        for identity in [short, &long, &not_hex, &spaced, "iroh:"] {
+            assert_eq!(PeerKey::from_identity(identity), None, "{identity}");
+        }
+    }
+
+    #[test]
+    fn an_identity_in_uppercase_hex_is_no_key() {
+        let key = PeerKey(SecretKey::generate().public());
+        let upper = format!("{IDENTITY_PREFIX}{}", key.to_string().to_uppercase());
+        assert_ne!(upper, whois_for(key).node, "the key has a letter");
+        assert_eq!(PeerKey::from_identity(&upper), None);
+    }
+
+    #[test]
+    fn an_identity_whose_bytes_are_no_key_is_no_key() {
+        let not_a_key = (0..=u8::MAX)
+            .map(|first| {
+                let mut bytes = [0; 32];
+                bytes[0] = first;
+                bytes
+            })
+            .find(|bytes| EndpointId::from_bytes(bytes).is_err())
+            .expect("some 32 bytes are no ed25519 key");
+        let hex: String = not_a_key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(PeerKey::from_identity(&format!("iroh:{hex}")), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

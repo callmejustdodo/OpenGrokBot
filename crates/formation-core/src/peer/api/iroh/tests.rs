@@ -306,6 +306,58 @@ impl Policy for GatedPolicy {
     }
 }
 
+/// [`TestPolicy`], whose `authenticate` fails with an internal error, as a
+/// store that cannot be read does, while `failing` is set.
+struct FailingPolicy {
+    inner: Arc<TestPolicy>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl FailingPolicy {
+    fn new(inner: Arc<TestPolicy>, failing: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            failing: std::sync::atomic::AtomicBool::new(failing),
+        })
+    }
+
+    fn fail(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Policy for FailingPolicy {
+    async fn authenticate(&self, whois: &WhoIs) -> Result<MemberId> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                "the store is unreadable",
+            ));
+        }
+        self.inner.authenticate(whois).await
+    }
+    async fn visible_agents(&self, caller: &Caller) -> Result<Vec<SharedAgentView>> {
+        self.inner.visible_agents(caller).await
+    }
+    async fn check_ask(
+        &self,
+        caller: &Caller,
+        target: &formation_proto::ask::AskTarget,
+    ) -> Result<()> {
+        self.inner.check_ask(caller, target).await
+    }
+    async fn check_request(&self, caller: &Caller, agent_id: AgentId) -> Result<()> {
+        self.inner.check_request(caller, agent_id).await
+    }
+    async fn visibility(&self, agent_id: AgentId) -> Result<Visibility> {
+        self.inner.visibility(agent_id).await
+    }
+    async fn evaluate(&self, context: &ToolContext, call: &ToolCall) -> Result<PolicyVerdict> {
+        self.inner.evaluate(context, call).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Calls from members
 // ---------------------------------------------------------------------------
@@ -506,6 +558,50 @@ async fn a_stranger_is_refused_without_a_policy_call() {
     assert_closed_with(&close, CloseCode::NotMember);
     assert!(entries.try_recv().is_err(), "the policy was asked");
     mac.stop([stranger]).await;
+}
+
+/// A member in the roster set whose check fails is not told it is out of
+/// the team: the close says to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_whose_membership_cannot_be_checked_is_closed_as_unchecked() {
+    let client = endpoint().await;
+    let minsu = member_of(&client, "minsu");
+    let mut mac = Mac::new(&[&minsu]).await;
+    mac.authority = FailingPolicy::new(mac.policy.clone(), true);
+    mac.serve(IrohApiConfig::default());
+
+    let close = refusal(&client, &mac.endpoint).await;
+
+    assert_closed_with(&close, CloseCode::MembershipUnchecked);
+    let stats = mac.stats();
+    assert_eq!(stats.refused_unchecked, 1);
+    assert_eq!(stats.refused_not_member, 0);
+    assert_eq!(stats.connections_admitted, 0);
+    mac.stop([client]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_whose_recheck_fails_is_closed_as_unchecked() {
+    let client = endpoint().await;
+    let minsu = member_of(&client, "minsu");
+    let mut mac = Mac::new(&[&minsu]).await;
+    let policy = FailingPolicy::new(mac.policy.clone(), false);
+    mac.authority = policy.clone();
+    mac.serve(IrohApiConfig::default());
+    let connection = mac.connect(&client).await;
+    assert_eq!(status(agents(&connection).await), StatusCode::OK);
+
+    policy.fail(true);
+    mac.hub.recheck_members();
+
+    assert_closed_with(
+        &closed_with(&connection).await,
+        CloseCode::MembershipUnchecked,
+    );
+    let stats = mac.stats();
+    assert_eq!(stats.closed_unchecked, 1);
+    assert_eq!(stats.closed_not_member, 0);
+    mac.stop([client]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

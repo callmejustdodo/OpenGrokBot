@@ -463,14 +463,23 @@ Added on 2026-11-20 for D-058; tracked in [issue #234](https://github.com/callme
 - Verification: `cargo test -p formation-core --features iroh peer::api::iroh`; `cargo test --workspace`.
 - Owner: B (review); written under issue #234
 
+### TASK-052: The peer client reaches a teammate over iroh
+- Status: in progress
+- References: D-058, [client rules](4_techspec.md#peer-transport-without-tailscale-d-058), FR-011, FR-016
+- Prerequisites: TASK-046
+- Change locations: `crates/formation-core/src/peer/client.rs` (a transport seam; the TCP code moves behind it unchanged), `crates/formation-core/src/peer/client/iroh.rs`, `crates/formation-core/src/peer/loopback_test.rs` (behind the `iroh` cargo feature; not wired into formationd)
+- Work: send calls and hold the events connection over one iroh connection for each teammate; map failures so the outbox behaves as on TCP; run each loopback scenario on both transports; install the crypto provider with the feature so the TCP client still works beside iroh.
+- Acceptance criteria: asking, the outbox while a teammate is down or restarts, a removed member, and roster events pass on both transports; with the feature off, every existing test passes and the TCP client behaves as before.
+- Verification: `cargo test -p formation-core --features iroh`; `cargo test --workspace`.
+- Owner: B (review); written under issue #234
+
 | Task | Outcome | Owner | References | Prerequisites |
 | --- | --- | --- | --- | --- |
-| TASK-047 | Invitations carry the creator's key and joining works over iroh; bad invitation codes are limited for each invitation | B | FR-008, NFR-006 | TASK-046 |
+| TASK-047 | Invitations carry the creator's key and joining works over iroh: the server lets a stranger reach only the join endpoint, a few at a time, and the team record keeps the creator's key | B | FR-008, NFR-006 | TASK-052 |
 | TASK-048 | A formationd setting selects the transport; Tailscale stays the default. iroh becomes a normal dependency, with the reqwest crypto-provider finding solved and the whole-workspace build checked | A with B and C | D-058, [build finding](4_techspec.md#peer-transport-without-tailscale-d-058) | TASK-047, TASK-052 |
 | TASK-049 | The app shows whether teammates are reachable without naming the tailnet | C with D | SC-002 | TASK-048 |
 | TASK-050 | Default relays are set and a team can set its own | B | D-058 | TASK-046 |
 | TASK-051 | After the two-Mac run passes, iroh is the default and setup needs no Tailscale | A, B, C | D-058, IC-6 | TASK-047 to TASK-050 |
-| TASK-052 | `PeerClient` reaches a member over iroh, and the loopback tests pass on both transports | B | FR-011, FR-016 | TASK-046 |
 | TASK-053 | Joining a team and masking the owner's email addresses need no GitHub CLI; a GitHub account is optional | B with A; the contract change needs all four roles | D-059, FR-008, NFR-003 | TASK-047 |
 
 **IC-6 · No Tailscale:** the two core journeys (ask a teammate's agent; request work with approval) pass between two Macs on different networks with Tailscale turned off.

@@ -38,9 +38,11 @@
 //!   process-wide rustls crypto provider. Observed on 2026-11-20 with reqwest
 //!   0.13.5: six `peer::loopback_test` tests panicked in
 //!   `reqwest::ClientBuilder::build`, and `PeerClient::new` would panic the
-//!   same way in formationd. Hence the narrow test filter above. Before this
-//!   transport ships, the process must install a crypto provider once, or the
-//!   tailnet client must move off reqwest.
+//!   same way in formationd. Hence the narrow test filter above. TASK-052
+//!   installs rustls' ring provider once, before `PeerClient::new` or a test
+//!   builds a `reqwest::Client` (`install_crypto_provider` in
+//!   [`peer::iroh`](super::iroh)); whether that stays the answer once iroh is
+//!   a normal dependency is TASK-048.
 //! - iroh's `RecvStream` and `SendStream` implement tokio's `AsyncRead` and
 //!   `AsyncWrite`, so `tokio::io::join(recv, send)` is the listener's `Io`.
 //!   axum's server (the WebSocket upgrade included), hyper's HTTP/1.1 client
@@ -83,26 +85,26 @@
 //!   connection before any stream, limits on connections and streams, a
 //!   header-read timeout, a removed member's connection closed, and why 0-RTT
 //!   is safe there. The key file's creation race and short-write case are
-//!   still open, in [`peer::iroh`](super::iroh), and so is how
+//!   still open, in [`peer::iroh`](super::iroh). How
 //!   [`PeerClient`](super::client::PeerClient) keeps one connection per
-//!   teammate.
+//!   teammate is settled by TASK-052, in the client's iroh transport
+//!   (`client/iroh.rs`).
 
 use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::connect_info::Connected;
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get as get_route;
 use axum::serve::{IncomingStream, Listener};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use hyper_util::rt::TokioIo;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use serde_json::json;
@@ -124,8 +126,6 @@ pub const EVENTS: [&str; 3] = ["first", "second", "third"];
 /// Sent as `Host`. Over iroh the QUIC handshake has already named the server,
 /// so the value carries no meaning.
 const AUTHORITY: &str = "formation-peer";
-/// The largest response body [`request`] reads.
-const BODY_LIMIT: usize = 1024 * 1024;
 /// Streams accepted but not yet taken by axum. Each connection has at most one
 /// stream waiting here, and waiting streams are taken in arrival order, so one
 /// connection cannot fill the queue. A peer that opens many connections still
@@ -277,46 +277,19 @@ async fn send_events(mut socket: WebSocket) {
 }
 
 /// `method path` over a fresh stream on `connection`, with `body` sent as JSON
-/// when given. Returns the status and the body.
+/// when given. Returns the status and the body. The exchange itself is the
+/// one the client sends calls with ([`peer::iroh`](super::iroh)'s
+/// `exchange`).
 pub async fn request(
     connection: &Connection,
     method: Method,
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> io::Result<(StatusCode, Bytes)> {
-    let (send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
-    let io = TokioIo::new(tokio::io::join(recv, send));
-    let (mut sender, http) = hyper::client::conn::http1::handshake::<_, Body>(io)
+    let body = body.map(serde_json::to_vec).transpose()?.map(Bytes::from);
+    super::iroh::exchange(connection, method, path, body)
         .await
-        .map_err(io::Error::other)?;
-    let request = axum::http::Request::builder()
-        .method(method)
-        .uri(path)
-        .header(header::HOST, AUTHORITY);
-    let request = match body {
-        Some(body) => request
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::to_vec(body)?)),
-        None => request.body(Body::empty()),
-    }
-    .map_err(io::Error::other)?;
-    // `sender` moves in, so the connection shuts the stream down once the body
-    // is read.
-    let exchange = async move {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(io::Error::other)?;
-        let status = response.status();
-        let body = axum::body::to_bytes(Body::new(response.into_body()), BODY_LIMIT)
-            .await
-            .map_err(io::Error::other)?;
-        Ok::<_, io::Error>((status, body))
-    };
-    let (reply, http) = tokio::join!(exchange, http);
-    let reply = reply?;
-    http.map_err(io::Error::other)?;
-    Ok(reply)
+        .map_err(|failed| failed.error)
 }
 
 /// `GET path` over a fresh stream on `connection`.
