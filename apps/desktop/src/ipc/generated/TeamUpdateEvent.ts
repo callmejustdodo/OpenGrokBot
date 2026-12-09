@@ -2,6 +2,7 @@
 import type { Team } from "./Team";
 
 /**
- * `team.update`: a member joined, left, was removed, or the invitation changed.
+ * `team.update`: a member joined, left, was removed, or the invitation changed. Also
+ * sent when a join request arrives or ends.
  */
 export type TeamUpdateEvent = { team: Team, };

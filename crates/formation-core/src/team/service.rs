@@ -408,6 +408,7 @@ impl<S: TeamRepo + Send + Sync + ?Sized> TeamService<S> {
                     me: me.id,
                     members: vec![],
                     invitation: None,
+                    join_requests: Vec::new(),
                 },
             }));
             RosterChange {
@@ -510,6 +511,7 @@ impl<S: TeamRepo + Send + Sync + ?Sized> TeamService<S> {
             me: self.me()?.id,
             members: self.store.members()?,
             invitation: self.open_invitation(record, self.now())?,
+            join_requests: Vec::new(),
         })
     }
 

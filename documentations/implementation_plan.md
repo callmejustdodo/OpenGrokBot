@@ -81,7 +81,7 @@ Only the documentation check exists today; the rest are added by TASK-001 and mu
 | 4 · Work requests and approvals | TASK-023 to TASK-027, TASK-044 | **IC-3 = today's milestone** |
 | 5 · Complete the first version | TASK-028 to TASK-040 | **IC-4** |
 | 6 · Codex | TASK-041 | **IC-5** |
-| 7 · Without Tailscale (D-058, D-059) | TASK-045 to TASK-054 | **IC-6** |
+| 7 · Without Tailscale (D-058, D-059, D-060) | TASK-045 to TASK-054 | **IC-6** |
 
 ## Tasks
 
@@ -441,7 +441,7 @@ Each Phase 5 task uses the same fields as the tasks above when it starts: change
 
 ### Phase 7 · Without Tailscale (IC-6)
 
-Added on 2026-11-20 for D-058; tracked in [issue #234](https://github.com/callmejustdodo/OpenGrokBot/issues/234). Each task is one pull request in B's paths and needs B's review. The Tailscale path stays the default until TASK-051.
+Added on 2026-11-20 for D-058; tracked in [issue #234](https://github.com/callmejustdodo/OpenGrokBot/issues/234). Each task is one pull request in B's paths and needs B's review, except TASK-054, which has three steps across the four roles. The Tailscale path stays the default until TASK-051.
 
 ### TASK-045: The peer protocol's shape runs over iroh with the caller's key from the connection
 - Status: in progress
@@ -483,9 +483,18 @@ Added on 2026-11-20 for D-058; tracked in [issue #234](https://github.com/callme
 - Verification: `cargo test -p formation-core --features iroh`; `cargo test --workspace`.
 - Owner: B (review); written under issue #234
 
+### TASK-054: The creator approves each join over iroh
+- Status: in progress (step 1)
+- References: D-060, [approval of a join](4_techspec.md#peer-transport-without-tailscale-d-058), FR-008, NFR-006, SC-001, SC-013
+- Prerequisites: TASK-047
+- Change locations: step 1, `crates/formation-proto/src/{team.rs,peer.rs,snapshot.rs,events.rs,lib.rs}` and the generated TypeScript in `apps/desktop/src/ipc/generated/`, with only what the new fields, commands and event force elsewhere: empty values in `crates/formation-core/src/{service/snapshot.rs,team/service.rs}`, the command list in `apps/desktop/src-tauri/tests/typescript_commands.rs`, a case in `apps/desktop/src/store/reducer.ts` that ignores the new event, and the two worlds in `tools/fake-formationd/fixtures/worlds/`. Step 2, `crates/formation-core/src/team/`, the collaboration store (a migration for join requests) and the iroh server and client under `crates/formation-core/src/peer/`. Step 3, formationd's wiring, `apps/desktop/` (SC-001 and SC-013), the copy in both languages and the mockup.
+- Work: step 1, the contract, in its own pull request as [rule 6](#execution-instructions-for-the-next-ai) asks: the `202` reply to a join, the join requests in the team, the join attempt and its state in the snapshot, the `join.update` event, and the commands `team_join_start`, `team_join_cancel` and `team_join_decide`. Additions only; nothing serves them yet. Step 2 (B), behind the `iroh` cargo feature: the creator's Mac records a request and its check code in place of admitting the caller, approving and denying, the answers to keys that waited after another was approved, the invitee's repeated call and its stored attempt, format characters dropped from a name, and `team_join` refusing a link that needs approval. The snapshot builder must fill `join_requests` (it leaves the invitation out today). Step 3 (A, C and D): formationd serves the commands, and the app shows the waiting state and the check code to the invitee and the request to the creator, moves its join to `team_join_start`, and reads a missing `join` or `join_requests` from an older formationd as empty. Before step 3, the roles decide whether the creator types the check code and whether a new request raises a notification (a new kind in A's part of the contract and a line in FR-007).
+- Acceptance criteria: step 1, every new type round-trips, a team and a snapshot written before the change still read, and every existing test passes with no change in behavior. Steps 2 and 3: with a valid link and no approval, a caller never becomes a member and reads no roster; after approval the invitee joins with no restart; a denied key is refused until the invitation ends; two requests under one name show different check codes; a join over the tailnet passes untouched.
+- Verification: `cargo test --workspace`; `cargo test -p formation-core --features iroh`; `pnpm -C apps/desktop ipc:generate` leaves no difference; `pnpm -C apps/desktop typecheck`, `lint` and `test`.
+- Owner: B with A, C and D; the contract needs approval from all four roles; written under issue #234
+
 | Task | Outcome | Owner | References | Prerequisites |
 | --- | --- | --- | --- | --- |
-| TASK-054 | A join over iroh waits for the creator's approval, or the link carries a strong secret: a leaked link alone must not let a stranger in | B with C and D; the contract change needs all four roles | [joining](4_techspec.md#peer-transport-without-tailscale-d-058), FR-008, NFR-006 | TASK-047 |
 | TASK-048 | A formationd setting selects the transport; Tailscale stays the default. iroh becomes a normal dependency, with the reqwest crypto-provider finding solved and the whole-workspace build checked | A with B and C | D-058, [build finding](4_techspec.md#peer-transport-without-tailscale-d-058) | TASK-047, TASK-052 |
 | TASK-049 | The app shows whether teammates are reachable without naming the tailnet | C with D | SC-002 | TASK-048 |
 | TASK-050 | Default relays are set and a team can set its own | B | D-058 | TASK-046 |

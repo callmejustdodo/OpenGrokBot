@@ -15,8 +15,10 @@
         "last_seen_at": null
       }
     ],
-    "invitation": null
+    "invitation": null,
+    "join_requests": []
   },
+  "join": null,
   "agents": [],
   "shares": [],
   "schedules": [],

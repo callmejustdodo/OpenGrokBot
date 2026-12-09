@@ -119,6 +119,9 @@ fn commands(cfg: &Config) -> Vec<Entry> {
         entry::<team::TeamCreate>(cfg),
         entry::<team::TeamInvite>(cfg),
         entry::<team::TeamJoin>(cfg),
+        entry::<team::TeamJoinStart>(cfg),
+        entry::<team::TeamJoinCancel>(cfg),
+        entry::<team::TeamJoinDecide>(cfg),
         entry::<team::TeamRemove>(cfg),
         entry::<team::TeamLeave>(cfg),
         // snapshot.rs (C)

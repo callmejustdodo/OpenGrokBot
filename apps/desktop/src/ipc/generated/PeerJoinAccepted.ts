@@ -4,7 +4,7 @@ import type { MemberId } from "./MemberId";
 import type { TeamId } from "./TeamId";
 
 /**
- * Reply to `POST /v1/team/join`.
+ * Reply to `POST /v1/team/join` once the caller is a member.
  */
 export type PeerJoinAccepted = { 
 /**

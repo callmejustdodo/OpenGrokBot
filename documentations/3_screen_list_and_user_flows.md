@@ -79,7 +79,7 @@ Interfaces without screens:
 ### SC-001 Welcome and setup
 - **Shows:** whether Claude Code and Codex are installed and signed in; create a team or join with an invitation link; a notifications permission step.
 - **Validation:** an invitation link must be valid and not expired.
-- **States:** harness missing (agents using it cannot start yet; setup continues); invitation expired; success (opens the main window).
+- **States:** harness missing (agents using it cannot start yet; setup continues); invitation expired; success (opens the main window). Without Tailscale (D-060, not in the mockup yet): waiting for the creator's approval, with the six-digit check code to read out to the creator and a way to stop waiting; refused by the creator; the invitation ended, or the creator let someone else in with it.
 
 ### SC-002 Menu bar panel
 - **Shows:** a one-line summary ("5 agents · 2 need you"), needs-attention items, then each agent with its state.
@@ -137,7 +137,7 @@ Interfaces without screens:
 
 ### SC-013 Team (center)
 - **Shows:** members with online state; "Invite" (expiring link); "Remove" for the team creator; "View agents" per member.
-- **States:** only me; invitation created.
+- **States:** only me; invitation created. Without Tailscale (D-060, not in the mockup yet), for the team creator: a request to join, with the name the invitee's Mac sent (and the GitHub login when it sent one), the check code in its own element apart from the name, "Approve" and "Deny".
 
 ### SC-014 Member's agents (center)
 - **Shows:** the member's online state, "Ask Minsu" (person-level), and their shared agents with role, harness, state, last activity, and whether they accept work requests. Starting a conversation adds it to the chat list.
@@ -243,6 +243,18 @@ flowchart TD
   D --> E{Link valid?}
   E -- No --> F[Expired: ask for a new link]
   E -- Yes --> G[Team members and their shared agents visible]
+```
+
+Without Tailscale (D-060), the creator approves the join between E and G:
+
+```mermaid
+flowchart TD
+  E{Link valid?} -- Yes --> H[Minsu: waiting, with a check code]
+  H --> I[Dohyeon: Team shows the request and its check code]
+  I --> J{Same code as Minsu reads out?}
+  J -- Approve --> G[Team members and their shared agents visible]
+  J -- Deny --> K[Minsu: refused]
+  H -- Invitation expired, replaced or used by another --> F[Ask for a new link]
 ```
 
 ### Flow 6 — Connect a detected agent (US-006)

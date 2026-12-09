@@ -110,7 +110,7 @@ pub struct PeerJoin {
     pub display_name: String,
 }
 
-/// Reply to `POST /v1/team/join`.
+/// Reply to `POST /v1/team/join` once the caller is a member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PeerJoinAccepted {
@@ -124,6 +124,25 @@ pub struct PeerJoinAccepted {
     #[serde(default)]
     #[ts(type = "number")]
     pub version: u64,
+}
+
+/// `202 Accepted` for `POST /v1/team/join` when the creator must approve the join
+/// (tech spec, "Peer transport without Tailscale"). The invitee's Mac repeats the
+/// same request to learn the decision: `202` again while the request waits; `200`
+/// with [`PeerJoinAccepted`] once approved; `403` `denied` when the creator refused;
+/// `409` `conflict` when the creator approved another request with this invitation;
+/// `404` `not_found` when the invitation expired or was replaced; `429`
+/// `rate_limited` when too many requests wait. Anything else (the creator's Mac
+/// unreachable, a timeout, a closed connection) decides nothing, and the invitee's
+/// Mac keeps asking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PeerJoinPending {
+    /// Six digits, chosen by the creator's Mac for this request. Both people see it,
+    /// and the creator approves the request whose code the invitee reads out.
+    pub check_code: String,
+    /// The request ends with its invitation.
+    pub expires_at: Timestamp,
 }
 
 /// `GET /v1/team`
@@ -323,6 +342,24 @@ mod tests {
         let old = serde_json::json!({ "member_id": team.members[1].id, "members": [] });
         let accepted: PeerJoinAccepted = serde_json::from_value(old).unwrap();
         assert_eq!((accepted.team_id, accepted.version), (None, 0));
+
+        let json = roundtrip(&PeerJoinPending {
+            check_code: "482913".into(),
+            expires_at: t0(),
+        });
+        assert_eq!(json["check_code"], "482913");
+    }
+
+    #[test]
+    fn a_pending_join_never_reads_as_an_accepted_one() {
+        // An older invitee that takes any join reply as `PeerJoinAccepted` must
+        // fail on a `202` body rather than think it joined.
+        let pending = serde_json::to_value(PeerJoinPending {
+            check_code: "482913".into(),
+            expires_at: t0(),
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<PeerJoinAccepted>(pending).is_err());
     }
 
     #[test]

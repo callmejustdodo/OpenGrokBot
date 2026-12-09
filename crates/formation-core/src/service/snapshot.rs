@@ -99,6 +99,7 @@ impl SnapshotBuilder {
                     me,
                     members: self.collab.members()?,
                     invitation: None,
+                    join_requests: Vec::new(),
                 })
             })
             .transpose()?;
@@ -121,6 +122,7 @@ impl SnapshotBuilder {
             Snapshot {
                 seq,
                 team,
+                join: None,
                 agents,
                 shares: self.collab.shares()?,
                 schedules: self.store.schedules(None)?,

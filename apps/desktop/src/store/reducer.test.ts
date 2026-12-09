@@ -99,6 +99,24 @@ describe("applyEnvelope", () => {
     expect(state.requests[id]).toBeUndefined();
   });
 
+  it("leaves the state unchanged on join.update but advances seq", () => {
+    const before = fromSnapshot(snapshot);
+    const after = apply(before, {
+      type: "join.update",
+      payload: {
+        join: {
+          team_id: "01930000-0000-7000-8000-000000000901",
+          check_code: "482913",
+          state: "waiting",
+          requested_at: AT,
+          expires_at: AT,
+        },
+      },
+    });
+    expect(after.seq).toBe(1);
+    expect({ ...after, seq: before.seq }).toEqual(before);
+  });
+
   it("returns new objects and leaves the previous state untouched", () => {
     const before = fromSnapshot(snapshot);
     const after = apply(before, {

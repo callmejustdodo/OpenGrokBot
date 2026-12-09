@@ -17,7 +17,7 @@ use crate::peer::PresenceEvent;
 use crate::policy::{ApprovalEvent, RuleUpdateEvent, ShareUpdateEvent};
 use crate::request::RequestUpdateEvent;
 use crate::snapshot::{NetworkUpdateEvent, RequestRemovedEvent, SettingsUpdateEvent};
-use crate::team::TeamUpdateEvent;
+use crate::team::{JoinUpdateEvent, TeamUpdateEvent};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -64,6 +64,8 @@ pub enum Event {
     RuleUpdate(RuleUpdateEvent),
     #[serde(rename = "team.update")]
     TeamUpdate(TeamUpdateEvent),
+    #[serde(rename = "join.update")]
+    JoinUpdate(JoinUpdateEvent),
     #[serde(rename = "peer.presence")]
     PeerPresence(PresenceEvent),
 
@@ -94,6 +96,7 @@ impl Event {
             Self::ShareUpdate(_) => "share.update",
             Self::RuleUpdate(_) => "rule.update",
             Self::TeamUpdate(_) => "team.update",
+            Self::JoinUpdate(_) => "join.update",
             Self::PeerPresence(_) => "peer.presence",
             Self::SettingsUpdate(_) => "settings.update",
             Self::NetworkUpdate(_) => "network.update",
@@ -170,6 +173,10 @@ mod tests {
                 rule: policy::samples::rule(id, MemberId::generate()),
             }),
             Event::TeamUpdate(TeamUpdateEvent { team }),
+            Event::JoinUpdate(JoinUpdateEvent {
+                join: Some(team::samples::join_attempt()),
+            }),
+            Event::JoinUpdate(JoinUpdateEvent { join: None }),
             Event::PeerPresence(PresenceEvent {
                 member_id: mate,
                 online: true,
@@ -206,8 +213,9 @@ mod tests {
     #[test]
     fn event_names_are_unique() {
         let mut names: Vec<&str> = every_event().iter().map(Event::name).collect();
-        // One sample per variant (question.update has two).
-        assert_eq!(names.len(), 19);
+        // One sample per variant (question.update and join.update have two).
+        assert_eq!(names.len(), 21);
+        assert!(names.contains(&"join.update"));
         names.dedup();
         let count = names.len();
         names.sort_unstable();

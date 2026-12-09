@@ -5,6 +5,7 @@ import type { Attention } from "./Attention";
 import type { Conversation } from "./Conversation";
 import type { DaemonInfo } from "./DaemonInfo";
 import type { HarnessStatus } from "./HarnessStatus";
+import type { JoinAttempt } from "./JoinAttempt";
 import type { NetworkStatus } from "./NetworkStatus";
 import type { Question } from "./Question";
 import type { Rule } from "./Rule";
@@ -24,7 +25,12 @@ export type Snapshot = { seq: Seq,
 /**
  * `None` until this Mac creates or joins a team (SC-001).
  */
-team: Team | null, agents: Array<Agent>, shares: Array<ShareSettings>, schedules: Array<Schedule>, 
+team: Team | null, 
+/**
+ * The join this Mac asked for that waits for the creator's approval or ended
+ * without one; `None` when there is none or once this Mac is a member.
+ */
+join: JoinAttempt | null, agents: Array<Agent>, shares: Array<ShareSettings>, schedules: Array<Schedule>, 
 /**
  * The recent end of each of my agents' conversations.
  */

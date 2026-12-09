@@ -82,6 +82,51 @@ pub struct Invitation {
     pub link: String,
 }
 
+/// A [`JoinRequest`], chosen by the creator's Mac when the request arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JoinRequestId(pub Uuid);
+
+impl JoinRequestId {
+    /// A new time-ordered ID (UUIDv7, as the data model requires).
+    pub fn generate() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl fmt::Display for JoinRequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for JoinRequestId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
+    }
+}
+
+/// A request to join that waits for the creator's decision. The name and the GitHub
+/// login are what the caller's Mac sent; nothing proves them. The first call fixes
+/// the name and the login; later calls from the same key cannot change them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JoinRequest {
+    pub id: JoinRequestId,
+    pub display_name: String,
+    /// What the caller's Mac sent, unproven; `None` when it sent none (a GitHub
+    /// account becomes optional with TASK-053).
+    pub github_login: Option<String>,
+    /// Six digits, chosen by the creator's Mac for this request. Both people see it,
+    /// and the creator approves the request whose code the invitee reads out.
+    pub check_code: String,
+    pub requested_at: Timestamp,
+    /// The request ends with its invitation.
+    pub expires_at: Timestamp,
+}
+
 /// The single team this Mac belongs to (one team in the first version).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -90,6 +135,66 @@ pub struct Team {
     pub members: Vec<Member>,
     /// The open invitation, shown to the creator.
     pub invitation: Option<Invitation>,
+    /// Requests that wait for this Mac's owner to decide; empty on every Mac but the
+    /// creator's.
+    #[serde(default)]
+    pub join_requests: Vec<JoinRequest>,
+}
+
+/// The join this Mac asked for over a link that needs the creator's approval. It
+/// stays, with its last state, until this Mac's owner clears it with
+/// `team_join_cancel` or starts another join, so the app can still say how it ended
+/// after a restart. When the creator approves, this Mac is a member: the attempt
+/// goes away and `team` appears (the `team.update` event is sent first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JoinAttempt {
+    pub team_id: TeamId,
+    /// As [`JoinRequest::check_code`]: the code this Mac's owner reads out to the
+    /// creator.
+    pub check_code: String,
+    pub state: JoinAttemptState,
+    pub requested_at: Timestamp,
+    /// The request ends with its invitation.
+    pub expires_at: Timestamp,
+}
+
+/// Where a [`JoinAttempt`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum JoinAttemptState {
+    /// The creator has not decided.
+    Waiting,
+    /// The creator refused.
+    Denied,
+    /// The invitation expired or the creator replaced it.
+    Expired,
+    /// The creator approved another request with this invitation.
+    Taken,
+    /// The join could not finish (for example the creator's reply did not pass this
+    /// Mac's checks). Also what an older build reads for a state it does not know
+    /// yet.
+    #[serde(other)]
+    Failed,
+}
+
+/// What `team_join_start` did: joined at once, or waits for the creator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TeamJoinOutcome {
+    Joined { team: Team },
+    Waiting { join: JoinAttempt },
+}
+
+/// The creator's answer to a [`JoinRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum JoinDecision {
+    Approve,
+    Deny,
 }
 
 /// Tailscale WhoIs on a peer connection. A tagged node has no user, so it has no
@@ -128,6 +233,38 @@ pub struct TeamJoin {
     pub display_name: Option<String>,
 }
 
+/// Joins with an invitation link of either form. A tailnet link joins at once; a
+/// link with the creator's key waits for the creator's approval. `team_join` keeps
+/// its present behavior until the creator's approval is served; after that it
+/// refuses a link that needs approval with `invalid_params` and sends nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TeamJoinStart {
+    /// What the invitee pasted: the invitation link ([`Invitation::link`]). A bare
+    /// code has no address, so it is refused.
+    pub code: String,
+    pub display_name: Option<String>,
+}
+
+/// Stops waiting for the creator's approval, or clears a join that ended. The
+/// creator's Mac is not told; the request stays there until the invitation ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TeamJoinCancel {}
+
+/// Creator only. Approving adds the member and uses the invitation; denying refuses
+/// that key for the rest of the invitation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TeamJoinDecide {
+    pub request_id: JoinRequestId,
+    pub decision: JoinDecision,
+    /// The code the creator typed in, when the app asks for it. When present,
+    /// approving succeeds only if it equals the request's check code.
+    #[serde(default)]
+    pub check_code: Option<String>,
+}
+
 /// Creator only. Ends the member's access at once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -145,13 +282,25 @@ commands! {
     TeamJoin => "team_join" -> Team;
     TeamRemove => "team_remove" -> Team;
     TeamLeave => "team_leave" -> ();
+    TeamJoinStart => "team_join_start" -> TeamJoinOutcome;
+    TeamJoinCancel => "team_join_cancel" -> ();
+    TeamJoinDecide => "team_join_decide" -> Team;
 }
 
-/// `team.update`: a member joined, left, was removed, or the invitation changed.
+/// `team.update`: a member joined, left, was removed, or the invitation changed. Also
+/// sent when a join request arrives or ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TeamUpdateEvent {
     pub team: Team,
+}
+
+/// `join.update`: the snapshot's `join` changed; `None` when it was cleared or this
+/// Mac became a member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct JoinUpdateEvent {
+    pub join: Option<JoinAttempt>,
 }
 
 #[cfg(test)]
@@ -191,14 +340,38 @@ pub(crate) mod samples {
                 ),
             }),
             members: vec![me, mate],
+            join_requests: vec![join_request()],
+        }
+    }
+
+    pub fn join_request() -> JoinRequest {
+        JoinRequest {
+            id: JoinRequestId::generate(),
+            display_name: "Minsu".into(),
+            github_login: Some("minsu".into()),
+            check_code: "482913".into(),
+            requested_at: t0(),
+            expires_at: t0(),
+        }
+    }
+
+    /// A join that waits for the creator; this Mac has no team yet.
+    pub fn join_attempt() -> JoinAttempt {
+        JoinAttempt {
+            team_id: TeamId::generate(),
+            check_code: "482913".into(),
+            state: JoinAttemptState::Waiting,
+            requested_at: t0(),
+            expires_at: t0(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::samples::team;
+    use super::samples::{join_attempt, team};
     use super::*;
+    use crate::common::Command;
     use crate::testutil::roundtrip;
 
     #[test]
@@ -234,5 +407,92 @@ mod tests {
         json.as_object_mut().unwrap().remove("link");
         let invitation: Invitation = serde_json::from_value(json).unwrap();
         assert_eq!(invitation.link, "");
+    }
+
+    #[test]
+    fn join_approval_payloads_round_trip() {
+        let team = team();
+        let request = &team.join_requests[0];
+        let json = roundtrip(&team);
+        assert_eq!(json["join_requests"][0]["check_code"], "482913");
+        assert_eq!(json["join_requests"][0]["github_login"], "minsu");
+        // A GitHub account is optional (TASK-053).
+        let json = roundtrip(&JoinRequest {
+            github_login: None,
+            ..request.clone()
+        });
+        assert!(json["github_login"].is_null());
+
+        let id = JoinRequestId::generate();
+        assert_eq!(roundtrip(&id), serde_json::json!(id.to_string()));
+        assert_eq!(id.to_string().parse::<JoinRequestId>().unwrap(), id);
+
+        assert_eq!(TeamJoinStart::METHOD, "team_join_start");
+        roundtrip(&TeamJoinStart {
+            code: "formation://join/7F3K-Q9PX?team=x".into(),
+            display_name: Some("Minsu".into()),
+        });
+        assert_eq!(roundtrip(&TeamJoinCancel {}), serde_json::json!({}));
+        let json = roundtrip(&TeamJoinDecide {
+            request_id: request.id,
+            decision: JoinDecision::Approve,
+            check_code: Some("482913".into()),
+        });
+        assert_eq!(json["decision"], "approve");
+        assert_eq!(json["check_code"], "482913");
+        assert_eq!(roundtrip(&JoinDecision::Deny), "deny");
+        // Additive field: a decision without `check_code` still reads.
+        let decide: TeamJoinDecide = serde_json::from_value(serde_json::json!({
+            "request_id": request.id,
+            "decision": "deny",
+        }))
+        .unwrap();
+        assert_eq!(decide.check_code, None);
+
+        let json = roundtrip(&TeamJoinOutcome::Joined { team: team.clone() });
+        assert_eq!(json["state"], "joined");
+        assert_eq!(json["team"]["me"], serde_json::json!(team.me));
+        let json = roundtrip(&TeamJoinOutcome::Waiting {
+            join: join_attempt(),
+        });
+        assert_eq!(json["state"], "waiting");
+        assert_eq!(json["join"]["state"], "waiting");
+        assert_eq!(json["join"]["check_code"], "482913");
+
+        let json = roundtrip(&JoinUpdateEvent {
+            join: Some(join_attempt()),
+        });
+        assert_eq!(json["join"]["state"], "waiting");
+        assert!(roundtrip(&JoinUpdateEvent { join: None })["join"].is_null());
+    }
+
+    #[test]
+    fn join_attempt_states_have_their_wire_names() {
+        for (state, name) in [
+            (JoinAttemptState::Waiting, "waiting"),
+            (JoinAttemptState::Denied, "denied"),
+            (JoinAttemptState::Expired, "expired"),
+            (JoinAttemptState::Taken, "taken"),
+            (JoinAttemptState::Failed, "failed"),
+        ] {
+            assert_eq!(roundtrip(&state), name);
+            let attempt = JoinAttempt {
+                state,
+                ..join_attempt()
+            };
+            assert_eq!(roundtrip(&attempt)["state"], name);
+        }
+        // A state from a newer build reads as `failed`.
+        let state: JoinAttemptState = serde_json::from_value(serde_json::json!("paused")).unwrap();
+        assert_eq!(state, JoinAttemptState::Failed);
+    }
+
+    #[test]
+    fn a_team_without_join_requests_still_reads() {
+        // Additive field: JSON written before `join_requests` existed still decodes.
+        let mut json = serde_json::to_value(team()).unwrap();
+        json.as_object_mut().unwrap().remove("join_requests");
+        let team: Team = serde_json::from_value(json).unwrap();
+        assert!(team.join_requests.is_empty());
     }
 }
