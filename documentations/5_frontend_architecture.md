@@ -41,7 +41,7 @@ apps/desktop/
 ```mermaid
 flowchart LR
   D["formationd"] -- "snapshot on connect" --> R["store reducer"]
-  D -- "events (agent.*, schedule.update, harness.update, notify, approval.*, question.update, request.update, request.removed, share.update, rule.update, team.update, peer.presence, settings.update, network.update)" --> R
+  D -- "events (agent.*, schedule.update, harness.update, notify, approval.*, question.update, request.update, request.removed, share.update, rule.update, team.update, join.update, peer.presence, settings.update, network.update)" --> R
   R --> V["views (React)"]
   V -- "commands via ipc/" --> T["src-tauri client"] --> D
 ```
@@ -61,7 +61,7 @@ flowchart LR
 
 | SC | View or component | Main data | Commands | States to implement (from M3) |
 | --- | --- | --- | --- | --- |
-| SC-001 | `views/welcome` | harness check, team | `team_create`, `team_join`, `harness_check`, `settings_update` | default, harness-missing, invite-expired |
+| SC-001 | `views/welcome` | harness check, team, join | `team_create`, `team_join`, `harness_check`, `settings_update`; with TASK-054, `team_join_start` and `team_join_cancel` | default, harness-missing, invite-expired |
 | SC-002 | `menubar.tsx` | agents, inbox counts | `focus_item` | default, all-clear, offline |
 | SC-003 | `components/sidebar` (TopIcons, NeedsYou, ChatList, ChatItem, ProfileBar) | agents, conversations, people, inbox count | `navigate` (UI only) | default, empty, detecting |
 | SC-004 | `views/new-agent` (PlusMenu, NewAgentSheet, AvatarPicker, HarnessPicker) | harness status | `agent_create` | plus-menu, default, harness-not-ready, name-taken |
@@ -73,7 +73,7 @@ flowchart LR
 | SC-010 | `views/inbox` | inbox items | `approval_open`, `question_answer`, `question_handoff` | default, empty |
 | SC-011 | `views/approval` (ApprovalSheet, RulePreview, DenyAlert) | approval, proposed rule | `approval_decide` | default, keep-similar, expiring, expired, deny-confirm |
 | SC-012 | `views/rules` | rules | `rules_update`, `rules_revoke` | default, empty |
-| SC-013 | `views/team` | members, invitation | `team_invite`, `team_remove` | default, only-me, invite |
+| SC-013 | `views/team` | members, invitation, join requests | `team_invite`, `team_remove`; with TASK-054, `team_join_decide` | default, only-me, invite |
 | SC-014 | `views/member` | member, shared agents | `ask`, `request_create` | online, offline, no-shared |
 | SC-015 | `views/ask-conversation` (PillHeader, AnswerBubble, ChoiceCard, WaitingCard, Composer) | question thread | `ask`, `question_cancel`, `question_refresh`, `question_route_choose` | answered, new, received, answering, unsure, stale, offline-waiting, sent-to-owner, unshared, error |
 | SC-016 | `views/work-request` (ComposeSheet, StatusSheet) | request | `request_create`, `request_cancel` | compose, status, not-accepted |

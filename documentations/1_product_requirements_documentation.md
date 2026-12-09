@@ -97,7 +97,7 @@ Everything else stays visible in the overview without alerts. Alerts use macOS n
 
 ### Team and sharing
 
-**FR-008 Team membership.** A member creates the team and invites others with an invitation link that expires. An invitee installs the app, accepts, and appears in the member list with an online or offline indicator. *Proposed:* the member who created the team can remove members; removal ends access at once.
+**FR-008 Team membership.** A member creates the team and invites others with an invitation link that expires. An invitee installs the app, accepts, and appears in the member list with an online or offline indicator. *Proposed:* the member who created the team can remove members; removal ends access at once. *Decided (D-060):* when teammates connect without Tailscale (D-058), the creator approves each join, so an invitation link alone lets nobody in.
 
 **FR-009 Share an agent.** Each agent is private until its owner shares it with the team (D-026). Per agent, the owner sets:
 - **Visibility:** answer only, or answer plus the conversation excerpts it drew on. Default: answer plus excerpts. The same setting applies to every teammate (D-025).

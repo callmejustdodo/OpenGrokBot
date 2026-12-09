@@ -38,6 +38,8 @@ pub struct MemoryCollabStore {
 struct StoreState {
     me: Option<MemberId>,
     team: Option<crate::ports::TeamRecord>,
+    /// Kept with `team`, as the SQLite store keeps it in the team row.
+    creator_key: Option<String>,
     members: Vec<Member>,
     removed: HashMap<MemberId, Timestamp>,
     invitations: Vec<Invitation>,
@@ -91,8 +93,13 @@ impl TeamRepo for MemoryCollabStore {
         Ok(lock(&self.state).team.clone())
     }
 
+    /// Updating a stored team keeps its creator key; forgetting it drops the key.
     fn put_team(&self, team: Option<&crate::ports::TeamRecord>) -> Result<()> {
-        lock(&self.state).team = team.cloned();
+        let mut state = lock(&self.state);
+        if team.is_none() || state.team.is_none() {
+            state.creator_key = None;
+        }
+        state.team = team.cloned();
         Ok(())
     }
 
@@ -172,6 +179,18 @@ impl TeamRepo for MemoryCollabStore {
             .iter()
             .find(|i| i.code == code)
             .cloned())
+    }
+
+    fn creator_key(&self) -> Result<Option<String>> {
+        let state = lock(&self.state);
+        Ok(state.team.as_ref().and(state.creator_key.clone()))
+    }
+
+    fn put_team_with_key(&self, team: &crate::ports::TeamRecord, creator_key: &str) -> Result<()> {
+        let mut state = lock(&self.state);
+        state.team = Some(team.clone());
+        state.creator_key = Some(creator_key.to_owned());
+        Ok(())
     }
 }
 

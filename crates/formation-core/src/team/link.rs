@@ -1,9 +1,26 @@
-//! Invitation links: `formation://join/<code>?host=<host>&port=<port>&team=<team id>`.
+//! Invitation links, in two forms:
 //!
-//! The link carries everything the invitee's formationd needs to reach the creator's
-//! Mac over the tailnet: the creator's MagicDNS name or tailnet IP, the peer port,
-//! the team, and the code (tech spec, "Team and roster"). The code stays in the path,
-//! where the mockup shows it.
+//! - Over the tailnet: `formation://join/<code>?host=<host>&port=<port>&team=<team id>`.
+//!   The link carries everything the invitee's formationd needs to reach the
+//!   creator's Mac over the tailnet: the creator's MagicDNS name or tailnet IP, the
+//!   peer port, the team, and the code (tech spec, "Team and roster").
+//! - Over iroh (TASK-047): `formation://join/<code>?key=<key>&team=<team id>`, with
+//!   the creator's endpoint key as 64 lowercase hex digits in place of a host and
+//!   port. The invitee's Mac dials that key.
+//!
+//! The code stays in the path, where the mockup shows it. A link with a `key` is
+//! of the iroh form and must not also name a `host` or `port` (`invalid_params`,
+//! whether or not the key is valid), so a pasted link never reaches a different
+//! Mac than the one its maker meant; a link without one follows the tailnet
+//! form's rules, with the same errors as before the iroh form existed. With the
+//! `iroh` feature a key must also be an ed25519 key
+//! (`PeerKey`); without it a key is checked for its shape only, and joining with
+//! such a link is refused later (`TeamService::join`), since that build cannot
+//! dial a key.
+//!
+//! Still open: a link carries no relay, so the creator's key must be found
+//! through the endpoint's address lookup; what production uses for that is not
+//! settled.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -16,16 +33,26 @@ use crate::ports::Result;
 
 pub const SCHEME_AND_PATH: &str = "formation://join/";
 
+/// What an iroh identity starts with: `iroh:` and the key in 64 lowercase hex
+/// digits, the text `peer::iroh::whois_for` writes. The team module names it
+/// itself, since it is built without the `iroh` feature too.
+pub const IROH_IDENTITY_PREFIX: &str = "iroh:";
+
 /// A parsed invitation link. Parsing validates every part, so its `Display` (the
 /// link itself) needs no escaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvitationLink {
     /// Canonical, such as `7F3K-Q9PX`.
     pub code: String,
-    /// A MagicDNS name (lowercase, no trailing dot) or a tailnet IP.
+    /// A MagicDNS name (lowercase, no trailing dot) or a tailnet IP. Empty in the
+    /// iroh form.
     pub host: String,
+    /// The creator's peer port; 0 in the iroh form.
     pub port: u16,
     pub team: TeamId,
+    /// The creator's endpoint key in 64 lowercase hex digits, in the iroh form;
+    /// `None` in the tailnet form.
+    pub key: Option<String>,
 }
 
 impl InvitationLink {
@@ -39,6 +66,19 @@ impl InvitationLink {
                 .filter(|&port| port != 0)
                 .ok_or_else(|| invalid("the peer port is not valid"))?,
             team,
+            key: None,
+        })
+    }
+
+    /// A link of the iroh form, for a creator whose iroh identity is `identity`
+    /// (`iroh:<key>`).
+    pub fn over_iroh(code: &str, identity: &str, team: TeamId) -> Result<Self> {
+        Ok(Self {
+            code: code::normalize(code).ok_or_else(|| invalid("not an invitation code"))?,
+            host: String::new(),
+            port: 0,
+            team,
+            key: Some(identity_key(identity)?),
         })
     }
 
@@ -59,45 +99,100 @@ impl InvitationLink {
         let code = code::normalize(&decode(path.trim_end_matches('/'))?)
             .ok_or_else(|| invalid("the link's invitation code is not valid"))?;
 
-        let (mut host, mut port, mut team) = (None, None, None);
+        let (mut host, mut port, mut team, mut key) = (None, None, None, None);
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let slot = match key {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let slot = match name {
                 "host" => &mut host,
                 "port" => &mut port,
                 "team" => &mut team,
+                "key" => &mut key,
                 _ => continue,
             };
             if slot.replace(decode(value)?).is_some() {
-                return Err(invalid(format!("the link names `{key}` twice")));
+                return Err(invalid(format!("the link names `{name}` twice")));
             }
         }
         let missing = |key: &str| invalid(format!("the link has no `{key}`"));
         let team = team.ok_or_else(|| missing("team"))?;
+        if let Some(key) = key {
+            // Neither form wins: a link that mixes them was not made by Formation.
+            if host.is_some() || port.is_some() {
+                return Err(invalid("the link names both a key and a host"));
+            }
+            let key = valid_key(&key)
+                .ok_or_else(|| invalid("the link's key is not valid; ask for a new link"))?;
+            return Ok(Self {
+                code,
+                host: String::new(),
+                port: 0,
+                team: parse_team(&team)?,
+                key: Some(key),
+            });
+        }
         Ok(Self {
             code,
             host: parse_host(&host.ok_or_else(|| missing("host"))?)?,
             port: parse_port(&port.ok_or_else(|| missing("port"))?)?,
-            team: team
-                .parse()
-                .map_err(|_| invalid("the link's team is not valid"))?,
+            team: parse_team(&team)?,
+            key: None,
         })
     }
 
-    /// `host:port` for [`crate::ports::Peers::join`]; IPv6 hosts in brackets.
+    /// Where [`crate::ports::Peers::join`] reaches the creator: `host:port`, IPv6
+    /// hosts in brackets, over the tailnet; the creator's iroh identity
+    /// (`iroh:<key>`) over iroh.
     pub fn address(&self) -> String {
-        address(&self.host, self.port)
+        match &self.key {
+            Some(key) => format!("{IROH_IDENTITY_PREFIX}{key}"),
+            None => address(&self.host, self.port),
+        }
     }
 }
 
 impl fmt::Display for InvitationLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{SCHEME_AND_PATH}{}?host={}&port={}&team={}",
-            self.code, self.host, self.port, self.team
-        )
+        match &self.key {
+            Some(key) => write!(
+                f,
+                "{SCHEME_AND_PATH}{}?key={key}&team={}",
+                self.code, self.team
+            ),
+            None => write!(
+                f,
+                "{SCHEME_AND_PATH}{}?host={}&port={}&team={}",
+                self.code, self.host, self.port, self.team
+            ),
+        }
     }
+}
+
+fn parse_team(team: &str) -> Result<TeamId> {
+    team.parse()
+        .map_err(|_| invalid("the link's team is not valid"))
+}
+
+/// The key of an iroh identity (`iroh:<key>`), checked as a link's key is.
+pub(crate) fn identity_key(identity: &str) -> Result<String> {
+    identity
+        .strip_prefix(IROH_IDENTITY_PREFIX)
+        .and_then(valid_key)
+        .ok_or_else(|| invalid("not an iroh identity"))
+}
+
+/// A link's key: 64 lowercase hex digits and, with the `iroh` feature, an
+/// ed25519 key.
+fn valid_key(key: &str) -> Option<String> {
+    let shaped = key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !shaped {
+        return None;
+    }
+    #[cfg(feature = "iroh")]
+    crate::peer::iroh::PeerKey::from_identity(&format!("{IROH_IDENTITY_PREFIX}{key}"))?;
+    Some(key.to_owned())
 }
 
 /// `host:port`, with an IPv6 host in brackets.
@@ -320,6 +415,100 @@ mod tests {
             let error = InvitationLink::parse(text).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidParams, "{why}: {text}");
         }
+    }
+
+    /// An ed25519 public key: RFC 8032's first test vector.
+    const KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const TEAM: &str = "team=0196f3b0-0000-7000-8000-000000000001";
+
+    #[test]
+    fn an_iroh_link_parses_back_and_names_the_creators_identity() {
+        let link = InvitationLink::over_iroh("7f3k q9px", &format!("iroh:{KEY}"), team()).unwrap();
+        let text = link.to_string();
+        assert_eq!(text, format!("formation://join/7F3K-Q9PX?key={KEY}&{TEAM}"));
+        assert_eq!(InvitationLink::parse(&text).unwrap(), link);
+        assert_eq!(link.key.as_deref(), Some(KEY));
+        assert_eq!(link.address(), format!("iroh:{KEY}"));
+        assert_eq!((link.host.as_str(), link.port), ("", 0));
+    }
+
+    #[test]
+    fn a_key_beside_a_host_or_port_is_invalid_params() {
+        let upper = KEY.to_uppercase();
+        for key in [KEY, &upper, ""] {
+            for beside in ["host=macmini&port=7413", "host=macmini", "port=7413"] {
+                let text = format!("formation://join/7F3K-Q9PX?{beside}&key={key}&{TEAM}&x=1");
+                let error = InvitationLink::parse(&text).unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidParams, "{text}");
+                assert_eq!(
+                    error.message, "the link names both a key and a host",
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_key_is_invalid_params() {
+        let upper = KEY.to_uppercase();
+        let long = format!("{KEY}0");
+        let not_hex = format!("{}g", &KEY[..63]);
+        for bad in [&KEY[..63], &long, &upper, &not_hex, ""] {
+            let alone = format!("formation://join/7F3K-Q9PX?key={bad}&{TEAM}");
+            let error = InvitationLink::parse(&alone).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidParams, "{alone}");
+            assert!(error.message.contains("key"), "{alone}: {error:?}");
+        }
+        let twice = format!("formation://join/7F3K-Q9PX?key={KEY}&key={KEY}&{TEAM}");
+        let error = InvitationLink::parse(&twice).unwrap_err();
+        assert!(error.message.contains("`key` twice"), "{error:?}");
+        let no_team = format!("formation://join/7F3K-Q9PX?key={KEY}");
+        assert_eq!(
+            InvitationLink::parse(&no_team).unwrap_err().message,
+            "the link has no `team`"
+        );
+    }
+
+    #[test]
+    fn an_identity_gives_its_key_only_with_the_prefix() {
+        assert_eq!(identity_key(&format!("iroh:{KEY}")).unwrap(), KEY);
+        for bad in [KEY.to_owned(), "iroh:".to_owned(), format!("IROH:{KEY}")] {
+            assert_eq!(
+                identity_key(&bad).unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
+        }
+    }
+
+    /// Without the feature this build cannot tell whether 32 bytes are a key;
+    /// joining with such a link is refused later.
+    #[cfg(not(feature = "iroh"))]
+    #[test]
+    fn without_the_iroh_feature_a_key_is_checked_for_its_shape_only() {
+        let any = "ff".repeat(32);
+        let link = InvitationLink::parse(&format!("formation://join/7F3K-Q9PX?key={any}&{TEAM}"));
+        assert_eq!(link.unwrap().key, Some(any));
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn with_the_iroh_feature_a_key_must_be_an_ed25519_key() {
+        let not_a_key: String = (0..=u8::MAX)
+            .map(|first| {
+                let mut bytes = [0; 32];
+                bytes[0] = first;
+                bytes
+            })
+            .find(|bytes| iroh::EndpointId::from_bytes(bytes).is_err())
+            .expect("some 32 bytes are no ed25519 key")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let text = format!("formation://join/7F3K-Q9PX?key={not_a_key}&{TEAM}");
+        assert_eq!(
+            InvitationLink::parse(&text).unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
     }
 
     #[test]

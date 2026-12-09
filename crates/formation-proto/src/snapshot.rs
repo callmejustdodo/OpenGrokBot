@@ -13,7 +13,7 @@ use crate::harness::Conversation;
 use crate::peer::SharedAgentView;
 use crate::policy::{Approval, Rule, ShareSettings};
 use crate::request::WorkRequest;
-use crate::team::Team;
+use crate::team::{JoinAttempt, Team};
 
 /// Everything the UI shows, as of event `seq`. Apply events with a higher `seq` in
 /// order; on a gap, take a new snapshot.
@@ -23,6 +23,10 @@ pub struct Snapshot {
     pub seq: Seq,
     /// `None` until this Mac creates or joins a team (SC-001).
     pub team: Option<Team>,
+    /// The join this Mac asked for that waits for the creator's approval or ended
+    /// without one; `None` when there is none or once this Mac is a member.
+    #[serde(default)]
+    pub join: Option<JoinAttempt>,
     pub agents: Vec<Agent>,
     pub shares: Vec<ShareSettings>,
     pub schedules: Vec<Schedule>,
@@ -186,6 +190,8 @@ mod tests {
                 ..Settings::default()
             },
             team: Some(team),
+            // A member has no join attempt.
+            join: None,
             daemon: DaemonInfo::current("0.1.0"),
             network: NetworkStatus { tailnet: true },
         };
@@ -194,6 +200,7 @@ mod tests {
         assert_eq!(json["settings"]["language"], "ko");
         assert_eq!(json["daemon"]["protocol"], PROTOCOL_VERSION);
         assert_eq!(json["network"]["tailnet"], true);
+        assert!(json["join"].is_null());
     }
 
     #[test]
@@ -201,6 +208,8 @@ mod tests {
         let snapshot = Snapshot {
             seq: Seq(0),
             team: None,
+            // Waiting for the creator's approval.
+            join: Some(team::samples::join_attempt()),
             agents: vec![],
             shares: vec![],
             schedules: vec![],
@@ -216,6 +225,20 @@ mod tests {
             daemon: DaemonInfo::current("0.1.0"),
             network: NetworkStatus { tailnet: false },
         };
-        assert!(roundtrip(&snapshot)["team"].is_null());
+        let json = roundtrip(&snapshot);
+        assert!(json["team"].is_null());
+        assert_eq!(json["join"]["state"], "waiting");
+
+        // Additive field: JSON written before `join` existed still decodes.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("join");
+        let read: Snapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            read,
+            Snapshot {
+                join: None,
+                ..snapshot
+            }
+        );
     }
 }

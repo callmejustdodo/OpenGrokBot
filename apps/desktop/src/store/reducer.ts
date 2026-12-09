@@ -297,6 +297,8 @@ function applyEvent(state: MirrorState, envelope: EventEnvelope): MirrorState {
     }
     case "team.update":
       return { ...state, team: event.payload.team };
+    case "join.update":
+      return state;
     case "peer.presence": {
       const { member_id, online, last_seen_at, agents } = event.payload;
       const team = state.team && {

@@ -86,6 +86,7 @@ As the member who creates the team, I want to invite my three teammates, so that
 
 - **Given** Dohyeon creates a team and an invitation link, **when** a teammate accepts it before it expires, **then** they appear in the member list with an online indicator.
 - **Failure:** an expired link is refused with a message explaining how to get a new one.
+- **Given** the team connects without Tailscale (D-060) and a teammate asks to join with the link, **when** Dohyeon approves the request whose check code the teammate reads out, **then** the teammate becomes a member; until then, and after Dohyeon denies, the teammate is not a member.
 - **Given** Dohyeon removes a member, **then** that member loses access at once.
 
 ### US-009 Share an agent safely
@@ -182,6 +183,7 @@ As a teammate, I want to ask a colleague's agent to do something and see what ha
 As a teammate, I want to join my team from an invitation, so that I can start asking.
 
 - **Given** Minsu has a valid invitation link, **when** Minsu installs OpenGrokBot and accepts, **then** Minsu sees the members and their shared agents.
+- **Given** the team connects without Tailscale (D-060), **when** Minsu accepts, **then** Minsu sees a check code to read out to the team's creator and waits; Minsu sees the members only after the creator approves.
 
 ### US-021 Delete my own questions
 **FR:** FR-013

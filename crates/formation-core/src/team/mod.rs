@@ -8,12 +8,14 @@
 //!   [`TeamService::apply_roster`]; removals apply first.
 //! - Invitations are single-use codes such as `7F3K-Q9PX` ([`code`]) that expire
 //!   after 24 hours, shared as a link carrying the creator's tailnet address, port,
-//!   and team ([`link`]).
+//!   and team, or for a team reached over iroh the creator's key and team
+//!   ([`link`]; TASK-047).
 //! - `POST /v1/team/join` ([`TeamService::handle_join`]) is the only peer call that
 //!   skips the member check. Tailscale WhoIs is still required, and the new
-//!   member's Tailscale login and node come from it, never from the body. Bad codes
-//!   are rate-limited ([`limit`]). The GitHub login is what the joiner's Mac read
-//!   from `gh api user` (MVP).
+//!   member's Tailscale login and node come from it, never from the body; over
+//!   iroh both are the caller's key as `iroh:<key>`. Bad codes are rate-limited
+//!   ([`limit`]). The GitHub login is what the joiner's Mac read from
+//!   `gh api user` (MVP).
 //! - Every other peer call maps WhoIs to a member by recorded login and node
 //!   ([`identity::authenticate`]); tagged and unknown nodes are refused.
 //! - State lives behind the `TeamRepo` part of the `CollabStore` port; the SQL is
@@ -32,6 +34,8 @@ pub mod roster;
 mod service;
 
 #[cfg(test)]
+mod iroh_tests;
+#[cfg(test)]
 mod tests;
 
 pub use identity::authenticate;
@@ -40,15 +44,23 @@ pub use link::InvitationLink;
 pub use peer::{TeamJoinEndpoint, forward_roster};
 pub use roster::RosterChange;
 pub use service::{
-    Clock, INVITATION_TTL, LocalIdentity, TailnetSelf, TeamConfig, TeamService, system_clock,
+    Clock, INVITATION_TTL, IROH_TEAM_PORT, IrohSelf, LocalIdentity, TailnetSelf, TeamConfig,
+    TeamService, system_clock,
 };
 
 use crate::ports::Migration;
 
 /// B's team schema, for A's migration runner (TASK-011). Versions are in
 /// [`crate::ports::MIGRATIONS_B`].
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 2000,
-    name: "team",
-    sql: include_str!("migrations/2000_team.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 2000,
+        name: "team",
+        sql: include_str!("migrations/2000_team.sql"),
+    },
+    Migration {
+        version: 2003,
+        name: "team creator key",
+        sql: include_str!("migrations/2003_team_creator_key.sql"),
+    },
+];
